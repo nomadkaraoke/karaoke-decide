@@ -2,7 +2,7 @@
 
 import sys
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -29,8 +29,13 @@ def legacy_jwt_token_path() -> Generator[None, None, None]:
     """Route test bearer tokens (e.g. "test-token", dot-less) down the legacy JWT path.
 
     Real dot-less tokens are gen sessions; test_auth_gen_tokens.py overrides this fixture.
+    "Today" is pinned before settings.legacy_jwt_sunset (2026-11-30) so these tests
+    don't start failing with 401 legacy_token_expired once the real date passes it.
     """
-    with patch("backend.api.deps.is_gen_token", return_value=False):
+    with (
+        patch("backend.api.deps.is_gen_token", return_value=False),
+        patch("backend.api.deps._today", return_value=date(2026, 11, 1)),
+    ):
         yield
 
 

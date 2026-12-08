@@ -25,6 +25,27 @@ POSTMARK_SMTP_PORT = 587
 POSTMARK_SMTP_TIMEOUT = 15
 
 
+# RFC 2606 / RFC 6761 reserved names: they can never receive mail. Sending to
+# them hard-bounces, gets the address suppressed (Postmark ErrorCode 406 on
+# every later send) and hurts our sender reputation. The production E2E signs
+# in with an example.com address, so these are skipped rather than sent.
+RESERVED_EMAIL_DOMAINS = ("example.com", "example.org", "example.net")
+RESERVED_EMAIL_TLDS = ("example", "test", "invalid", "localhost")
+
+# Postmark API error: recipient is marked inactive (bounced/complained/suppressed).
+POSTMARK_INACTIVE_RECIPIENT = 406
+
+
+def _is_reserved_domain(email: str) -> bool:
+    """True if the address is at a reserved domain that can't receive mail."""
+    domain = email.rpartition("@")[2].strip().rstrip(".").lower()
+    if not domain:
+        return False
+    if any(domain == d or domain.endswith(f".{d}") for d in RESERVED_EMAIL_DOMAINS):
+        return True
+    return domain.rpartition(".")[2] in RESERVED_EMAIL_TLDS
+
+
 def _is_edge_block(response: httpx.Response) -> bool:
     """True for a 403 without a JSON body: an IP-level block at Postmark's edge.
 
@@ -70,7 +91,15 @@ class EmailService:
         Returns True on 2xx, False otherwise. Logs Postmark's structured
         error (ErrorCode/Message) when available so suppressions or
         unverified-signature errors surface clearly.
+
+        Reserved domains (example.com, *.test, ...) are never sent to; this is
+        the single chokepoint for both the API and the SMTP fallback, so they
+        report success without contacting Postmark.
         """
+        if _is_reserved_domain(to_email):
+            logger.info(f"Email service skipping send to reserved domain: {to_email}")
+            return True
+
         payload = {
             "From": self.settings.postmark_from_email,
             "To": to_email,
@@ -105,12 +134,26 @@ class EmailService:
 
         try:
             err = response.json()
-            logger.error(
-                f"Postmark returned status {response.status_code}: "
-                f"ErrorCode={err.get('ErrorCode')} Message={err.get('Message')}"
-            )
         except ValueError:
+            err = None
+        if not isinstance(err, dict):
             logger.error(f"Postmark returned status {response.status_code}: {response.text[:200]}")
+            return False
+
+        if err.get("ErrorCode") == POSTMARK_INACTIVE_RECIPIENT:
+            # Expected: the recipient bounced/complained before and Postmark
+            # suppresses them. Not actionable for us, so not an ERROR.
+            logger.warning(
+                f"Postmark returned status {response.status_code}: "
+                f"ErrorCode={err.get('ErrorCode')} (inactive recipient {to_email}) "
+                f"Message={err.get('Message')}"
+            )
+            return False
+
+        logger.error(
+            f"Postmark returned status {response.status_code}: "
+            f"ErrorCode={err.get('ErrorCode')} Message={err.get('Message')}"
+        )
         return False
 
     async def _send_via_smtp(self, to_email: str, subject: str, html_content: str) -> bool:
