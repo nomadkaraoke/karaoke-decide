@@ -721,10 +721,10 @@ def test_crowd_seed_then_route_shows_figure(client: TestClient, fs: FakeFirestor
 
     got = client.get(_crowd_url(CROWD_KEY)).json()
     assert got == {
-        "singers": 5,  # 6, rounded down
-        "comfortable_share": 0.8,
-        "too_high_share": 0.2,
-        "too_low_share": 0.0,
+        "singers": None,  # one singer outside the bucket: the overall figure would expose them
+        "comfortable_share": None,
+        "too_high_share": None,
+        "too_low_share": None,
         "bucket": "baritone",
         "bucket_singers": 5,
         "bucket_comfortable_share": 1.0,

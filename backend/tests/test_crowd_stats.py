@@ -129,18 +129,20 @@ def test_crowd_bucket_needs_five_in_bucket() -> None:
 
 
 def test_one_singers_answer_cannot_be_worked_out() -> None:
-    """R27: five of six singers are baritones, so exact figures would give the sixth singer's answer away."""
-
-    def figure(sixth: str) -> dict:
+    """R27: five of six singers are baritones; whatever the sixth answered, a baritone sees the same figure."""
+    figures = []
+    for sixth in ("right", "too_high", "too_low"):
         votes = {"right": 4, "too_high": 1}
         votes[sixth] = votes.get(sixth, 0) + 1
-        return crowd_figure(_stats(**votes, by_bucket={"baritone": {"right": 4, "too_high": 1}}), "baritone").model_dump()
+        stats = _stats(**votes, by_bucket={"baritone": {"right": 4, "too_high": 1}})
+        figures.append(crowd_figure(stats, "baritone"))
+    assert figures[0] == figures[1] == figures[2]
+    assert figures[0].bucket_comfortable_share == 0.8 and figures[0].singers is None
 
-    for fig in (figure("right"), figure("too_high"), figure("too_low")):
-        assert fig["singers"] == fig["bucket_singers"] == 5  # not "there is one more singer"
-        for name, value in fig.items():
-            if name.endswith("_share") and value is not None:
-                assert value == round(value, 1), name
+
+def test_figures_are_coarse() -> None:
+    fig = crowd_figure(_stats(right=8, too_high=3), None)
+    assert (fig.singers, fig.comfortable_share, fig.too_high_share) == (10, 0.7, 0.3)
 
 
 def test_crowd_bucket_shown() -> None:

@@ -107,7 +107,8 @@ def apply_pleaser(
 class SongCrowd(BaseModel):
     """How the crowd found a song, thresholded and coarsened server-side: no exact figure ever leaves.
 
-    Shares are to the nearest tenth and singer counts rounded down to a multiple of 5 (R27, 2026-12-25).
+    Shares are to the nearest tenth, singer counts rounded down to a multiple of 5, and the overall figure is
+    left out beside a bucket figure when it would expose the 1-4 singers outside that bucket (R27, 2026-12-25).
 
     The overall fields are null below ``CROWD_MIN_SINGERS`` key answers; the bucket fields are null
     unless the viewer has a bucket with at least ``CROWD_MIN_BUCKET`` answers;
@@ -171,6 +172,9 @@ def crowd_figure(stats: dict[str, Any] | None, viewer_bucket: str | None) -> Son
         out.bucket = viewer_bucket
         out.bucket_singers = _coarse(bn)
         out.bucket_comfortable_share = _share(b["right"], bn)
+        # With 1-4 singers outside the bucket, overall minus bucket would be those few people's answers.
+        if 0 < n - bn < CROWD_MIN_SINGERS:
+            out.singers = out.comfortable_share = out.too_high_share = out.too_low_share = None
     return out
 
 
