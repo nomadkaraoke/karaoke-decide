@@ -334,6 +334,7 @@ cloud_run_service = gcp.cloudrunv2.Service(
                     # Phase 3d voice session: voice.db (voice/latest.json) and user recordings.
                     {"name": "VOICE_DATA_BUCKET", "value": "nomadkaraoke-musicbrainz-data"},
                     {"name": "VOICE_RECORDINGS_BUCKET", "value": "nomadkaraoke-voice-recordings"},
+                    {"name": "VOICE_SESSION_OPEN", "value": "true"},  # every signed-in user, not just admins
                     # Secrets from Secret Manager
                     {
                         "name": "JWT_SECRET",

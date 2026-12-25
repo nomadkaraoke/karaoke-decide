@@ -203,6 +203,9 @@ song_singability_ratings
 ### Technical Implementation
 
 #### User Vocal Detection
+
+**Status (2026-12):** built in the mobile app as the vocal range test and the guided voice session, which is open to every signed-in user since v0.40.0. Tuning continues with real singers ([VOICE-SESSION-TUNING.md](VOICE-SESSION-TUNING.md)).
+
 - Optional enhancement, not required for onboarding
 - "Sing into your phone for 60 seconds" (scale or free singing)
 - Works in browser using Web Audio API

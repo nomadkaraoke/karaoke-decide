@@ -698,6 +698,7 @@ def test_main_api_has_voice_env(pulumi_main: dict[str, Any], ci_main_deploy: dic
     envs = _kv(str(ci_main_deploy["--set-env-vars"]))
     assert envs["VOICE_DATA_BUCKET"] == "nomadkaraoke-musicbrainz-data"
     assert envs["VOICE_RECORDINGS_BUCKET"] == "nomadkaraoke-voice-recordings"
+    assert envs["VOICE_SESSION_OPEN"] == "true"  # the voice session is open to every signed-in user
     assert _kv(str(ci_main_deploy["--set-secrets"]))["ADMIN_TOKENS"] == "admin-tokens:latest"
     assert _secret_envs(_container(pulumi_main))["ADMIN_TOKENS"] == "admin-tokens:latest"
 
