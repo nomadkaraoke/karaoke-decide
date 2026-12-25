@@ -277,7 +277,7 @@ class VoiceRecordingService:
             },
         )
         attempt_id = f"{session_id}:{attempt_n}"
-        await self._fs.update_document(ATTEMPTS_COLLECTION, attempt_id, {"recording_id": recording_id})
+        linked = await self._link(attempt_id, recording_id)
 
         # A delete-all that ran while this upload was in flight may have missed the object, so undo it.
         purge = await self._fs.get_document(PURGES_COLLECTION, user_id)
@@ -287,12 +287,14 @@ class VoiceRecordingService:
         withdrawn = (current.get("setup") or {}).get("record") is not True
         # A delete-one of this very recording marks the attempt first, so the marker now means it ran mid-flight.
         deleted_one = bool((await self._fs.get_document(ATTEMPTS_COLLECTION, attempt_id) or {}).get(DELETED_MARKER))
-        purged = withdrawn or (purged_at is not None and purged_at >= started)
+        # Account deletion removes the attempt itself: left alone, the audio would have no owner to delete it.
+        purged = not linked or withdrawn or (purged_at is not None and purged_at >= started)
         if purged or deleted_one:
             try:
                 await asyncio.to_thread(self._delete_blob, name)
                 await self._fs.delete_document(RECORDINGS_COLLECTION, recording_id)
-                await self._fs.update_document(ATTEMPTS_COLLECTION, attempt_id, {"recording_id": None})
+                if linked:
+                    await self._fs.update_document(ATTEMPTS_COLLECTION, attempt_id, {"recording_id": None})
             except Exception:  # never a 500: the user's next delete sweeps what is left
                 logger.warning("could not fully undo recording %s after a delete", recording_id, exc_info=True)
             if purged:
@@ -300,6 +302,16 @@ class VoiceRecordingService:
             logger.warning("voice upload undone: recording %s was deleted by its owner mid-upload", recording_id)
             raise RecordingDeletedError(recording_id)
         return recording_id
+
+    async def _link(self, attempt_id: str, recording_id: str) -> bool:
+        """Point the attempt at its recording; False when the attempt was erased meanwhile."""
+        try:
+            await self._fs.update_document(ATTEMPTS_COLLECTION, attempt_id, {"recording_id": recording_id})
+        except Exception:
+            if await self._fs.get_document(ATTEMPTS_COLLECTION, attempt_id) is not None:
+                raise
+            return False
+        return True
 
     async def delete_one(self, user_id: str, recording_id: str) -> None:
         """Erase one of the user's recordings: object (real erasure), doc and attempt link. Idempotent.

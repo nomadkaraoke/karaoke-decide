@@ -19,8 +19,10 @@ from backend.api.routes.admin_voice import get_recordings_bucket
 from backend.config import BackendSettings
 from backend.main import app
 from backend.services import voice_recording_service as vrs
+from backend.services.user_deletion import erase_voice_data
 from backend.services.voice_recording_service import LocalBucket, VoiceRecordingService
 from backend.tests.test_karaoke_log_routes import RouteFirestore
+from backend.tests.test_test_support import FakeFirestore
 from karaoke_decide.core.models import User
 
 USER = "user_rec_a"
@@ -77,7 +79,7 @@ MakeClient = Callable[..., TestClient]
 
 @pytest.fixture
 def make_client(fs: RouteFirestore, bucket: FakeBucket) -> Iterator[MakeClient]:
-    def make(*, user_id: str = USER, admin: bool = True, open_: bool = False) -> TestClient:
+    def make(*, user_id: str = USER, admin: bool = True, open_: bool = False, guest: bool = False) -> TestClient:
         settings = BackendSettings(
             environment="development",
             google_cloud_project="test-project",
@@ -86,7 +88,9 @@ def make_client(fs: RouteFirestore, bucket: FakeBucket) -> Iterator[MakeClient]:
         )
         app.dependency_overrides[get_settings] = lambda: settings
         app.dependency_overrides[get_firestore] = lambda: fs
-        app.dependency_overrides[get_current_user] = lambda: User(id=user_id, email="x@example.com", is_admin=admin)
+        app.dependency_overrides[get_current_user] = lambda: User(
+            id=user_id, email=None if guest else "x@example.com", is_admin=admin, is_guest=guest
+        )
         app.dependency_overrides[get_recordings_bucket] = lambda: bucket
         return TestClient(app)
 
@@ -695,3 +699,56 @@ async def test_upload_in_flight_during_delete_one_undoes_itself(bucket: FakeBuck
     assert bucket.objects == {}
     assert rfs.cols["voice_recordings"] == {}
     assert rfs.cols["voice_attempts"]["s1:1"]["recording_id"] is None
+
+
+# ---------------------------------------------------------------- open to everyone (G1)
+
+
+def test_recording_has_no_default_and_only_a_yes_turns_it_on(
+    make_client: MakeClient, fs: RouteFirestore, bucket: FakeBucket
+) -> None:
+    c = make_client(admin=False, open_=True)
+    setup = {"posture": "standing", "warmth": "warm", "headphones": True}
+    assert c.post("/api/voice/sessions", json=setup).status_code == 422  # the app must ask
+    assert c.post("/api/voice/sessions", json={**setup, "record": None}).status_code == 422
+    sid = c.post("/api/voice/sessions", json={**setup, "record": False}).json()["session_id"]
+    fs.cols.setdefault("voice_attempts", {})[f"{sid}:1"] = {"user_id": USER, "session_id": sid, "n": 1}
+    assert _post(c, sid=sid).json() == {"detail": "recording_not_consented"}
+    assert c.patch(f"/api/voice/sessions/{sid}", json={"record": None}).status_code == 204  # not a yes
+    assert _post(c, sid=sid).status_code == 403
+    assert bucket.objects == {}
+    assert c.patch(f"/api/voice/sessions/{sid}", json={"record": True}).status_code == 204
+    assert _post(c, sid=sid).status_code == 201
+
+
+def test_a_guests_recording_is_refused(make_client: MakeClient, fs: RouteFirestore, bucket: FakeBucket) -> None:
+    """A guest's id is dropped when they sign in (claim-guest), which would leave audio nobody can delete."""
+    _seed(fs)
+    r = _post(make_client(admin=False, open_=True, guest=True))
+    assert r.status_code == 403 and r.json() == {"detail": "sign_in_required"}
+    assert bucket.objects == {} and "voice_recordings" not in fs.cols
+
+
+@pytest.mark.asyncio
+async def test_upload_racing_account_deletion_leaves_nothing(bucket: FakeBucket) -> None:
+    """The erasure removed the session and attempt while the audio was being stored: nobody could ever delete it."""
+
+    class ErasableFirestore(RacingFirestore, FakeFirestore):
+        pass
+
+    rfs = ErasableFirestore()
+    _seed(rfs)
+    svc = VoiceRecordingService(rfs, bucket)  # type: ignore[arg-type]
+    rfs.hook = lambda: erase_voice_data(rfs, bucket, USER)  # type: ignore[arg-type]
+    with pytest.raises(vrs.RecordingsDeletedError):
+        await svc.upload(
+            USER,
+            session_id="s1",
+            attempt_n=1,
+            duration_s=1.0,
+            device=None,
+            content_type="audio/mp4",
+            file=io.BytesIO(AUDIO),
+        )
+    assert bucket.objects == {}
+    assert rfs.cols["voice_recordings"] == {} and rfs.cols["voice_attempts"] == {}

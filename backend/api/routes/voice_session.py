@@ -246,6 +246,8 @@ async def upload_recording(
 ) -> RecordingCreated:
     if set((await request.form()).keys()) - _FORM_FIELDS:  # cached by FastAPI's own parse
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="unknown_form_fields")
+    if user.is_guest:  # a guest's id is dropped when they sign in: nobody could delete the audio any more
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="sign_in_required")
     content_type = (file.content_type or "").split(";")[0].strip().lower()
     try:
         recording_id = await service.upload(
