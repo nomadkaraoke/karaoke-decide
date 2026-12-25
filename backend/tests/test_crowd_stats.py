@@ -124,8 +124,25 @@ def test_crowd_overall_at_five() -> None:
 def test_crowd_bucket_needs_five_in_bucket() -> None:
     stats = _stats(right=6, too_high=3, by_bucket={"baritone": {"right": 2, "too_high": 2}})
     fig = crowd_figure(stats, "baritone")
-    assert fig.singers == 9
+    assert fig.singers == 5  # 9, rounded down
     assert fig.bucket is None and fig.bucket_singers is None and fig.bucket_comfortable_share is None
+
+
+def test_one_singers_answer_cannot_be_worked_out() -> None:
+    """R27: five of six singers are baritones; whatever the sixth answered, a baritone sees the same figure."""
+    figures = []
+    for sixth in ("right", "too_high", "too_low"):
+        votes = {"right": 4, "too_high": 1}
+        votes[sixth] = votes.get(sixth, 0) + 1
+        stats = _stats(**votes, by_bucket={"baritone": {"right": 4, "too_high": 1}})
+        figures.append(crowd_figure(stats, "baritone"))
+    assert figures[0] == figures[1] == figures[2]
+    assert figures[0].bucket_comfortable_share == 0.8 and figures[0].singers is None
+
+
+def test_figures_are_coarse() -> None:
+    fig = crowd_figure(_stats(right=8, too_high=3), None)
+    assert (fig.singers, fig.comfortable_share, fig.too_high_share) == (10, 0.7, 0.3)
 
 
 def test_crowd_bucket_shown() -> None:

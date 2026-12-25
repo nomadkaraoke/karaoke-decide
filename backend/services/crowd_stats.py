@@ -105,7 +105,10 @@ def apply_pleaser(
 
 
 class SongCrowd(BaseModel):
-    """How the crowd found a song, thresholded server-side: raw counts below the minimums never leave.
+    """How the crowd found a song, thresholded and coarsened server-side: no exact figure ever leaves.
+
+    Shares are to the nearest tenth, singer counts rounded down to a multiple of 5, and the overall figure is
+    left out beside a bucket figure when it would expose the 1-4 singers outside that bucket (R27, 2026-12-25).
 
     The overall fields are null below ``CROWD_MIN_SINGERS`` key answers; the bucket fields are null
     unless the viewer has a bucket with at least ``CROWD_MIN_BUCKET`` answers;
@@ -138,7 +141,14 @@ def _bucket_counts(stats: dict[str, Any], bucket: str | None) -> dict[str, int] 
 
 
 def _share(n: int, of: int) -> float:
-    return round(n / of, 4)
+    """A share to the nearest tenth: in a small group an exact one can give a single singer's answer away
+    (6 singers of whom 5 are one voice type: the difference is the sixth singer)."""
+    return round(n / of, 1)
+
+
+def _coarse(n: int) -> int:
+    """A singer count rounded down to a multiple of 5, for the same reason."""
+    return n - n % 5
 
 
 def crowd_figure(stats: dict[str, Any] | None, viewer_bucket: str | None) -> SongCrowd:
@@ -152,7 +162,7 @@ def crowd_figure(stats: dict[str, Any] | None, viewer_bucket: str | None) -> Son
     n = sum(total.values())
     if n < CROWD_MIN_SINGERS:
         return out
-    out.singers = n
+    out.singers = _coarse(n)
     out.comfortable_share = _share(total["right"], n)
     out.too_high_share = _share(total["too_high"], n)
     out.too_low_share = _share(total["too_low"], n)
@@ -160,8 +170,11 @@ def crowd_figure(stats: dict[str, Any] | None, viewer_bucket: str | None) -> Son
     bn = sum(b.values()) if b else 0
     if b is not None and bn >= CROWD_MIN_BUCKET:
         out.bucket = viewer_bucket
-        out.bucket_singers = bn
+        out.bucket_singers = _coarse(bn)
         out.bucket_comfortable_share = _share(b["right"], bn)
+        # With 1-4 singers outside the bucket, overall minus bucket would be those few people's answers.
+        if 0 < n - bn < CROWD_MIN_SINGERS:
+            out.singers = out.comfortable_share = out.too_high_share = out.too_low_share = None
     return out
 
 
