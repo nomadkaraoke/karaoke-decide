@@ -212,7 +212,7 @@ class LovedSongOut(BaseModel):
 
 
 class ResultOut(BaseModel):
-    voice_type: str
+    voice_type: str  # "unknown" while nothing says which: no song with range evidence and no earlier profile
     between: str | None
     confidence_label: ConfidenceLabel
     top_p: float
@@ -225,6 +225,7 @@ class ResultOut(BaseModel):
     # The highest note labelled falsetto on an attempt that counts (since v0.33.0); null without one.
     falsetto_high: int | None = None
     attempts: int
+    evidence_attempts: int = 0  # songs the voice type rests on (known well enough or measured, and not excluded)
     partial: bool
     improve_hint: ImproveHint | None
     done_reason: DoneReason | None

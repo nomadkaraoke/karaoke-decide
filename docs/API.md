@@ -2262,9 +2262,11 @@ Works in any session state (no attempts yet: the prior, `partial: true`). On an 
 
 ```json
 {"voice_type": "tenor", "between": null, "confidence_label": "low", "top_p": 0.5, "low": 45, "high": 69,
- "comfort_low": 49, "comfort_high": 59, "comfort_source": "measured", "falsetto_high": 69, "attempts": 3, "partial": false, "improve_hint": null, "done_reason": "confident", "profile_saved": false,
+ "comfort_low": 49, "comfort_high": 59, "comfort_source": "measured", "falsetto_high": 69, "attempts": 3, "evidence_attempts": 3, "partial": false, "improve_hint": null, "done_reason": "confident", "profile_saved": false,
  "suited": [], "loved": [{"song_key": "artist|title", "artist": "Artist", "title": "Title"}]}
 ```
+
+`evidence_attempts` (since v0.39.0) is how many songs the voice type rests on: known better than "barely" or with usable pitch, and not excluded. With none, and no earlier voice profile, `voice_type` is `"unknown"` (and `between` is `null`): nothing says which type, and `low`..`comfort_high` are only the model's starting average, not worth showing. `confidence_label` is never above `low` before 3 such songs.
 
 `falsetto_high` (since v0.33.0; `null` without one) is the highest note labelled falsetto (`note_labels`, rounded) on an attempt that counts: excluded attempts' labels don't. Falsetto notes are kept out of the chest range: `low`/`high` and the comfort come from the chest-only `pitch` the app sends with `pitch_all`. For an attempt with labels but no `pitch_all` (an older app), only `held_high` is capped below the lowest falsetto label; its percentiles are kept, so the tessitura evidence can still include falsetto notes there.
 
@@ -2307,7 +2309,7 @@ Your voice data, for "Your recordings" on Me: the signed-in user's sessions that
 
 ### POST /api/voice/recordings
 
-Private, consent-gated audio of one attempt (multipart form: `file`, `session_id`, `attempt_n` 1-12, `duration_s`, optional `device`; other fields `422 unknown_form_fields`). Audio is `audio/mp4` or `audio/wav`, at most 20 MiB. Returns `201 {"recording_id": "..."}`. Errors: `403 voice_session_disabled`, `403 recording_not_consented` (the session setup had `record: false`), `403 session_forbidden` (not the user's session), `404 attempt_not_found`, `409 recordings_deleted` (the user deleted their recordings while this upload ran; nothing was kept), `409 recording_deleted` (the user deleted this take's recording; nothing was kept), `413 recording_too_large` (checked before the whole body is read), `415 unsupported_media_type`, `422 empty_recording` or form validation.
+Private, consent-gated audio of one attempt (multipart form: `file`, `session_id`, `attempt_n` 1-12, `duration_s`, optional `device`; other fields `422 unknown_form_fields`). Audio is `audio/mp4` or `audio/wav`, at most 20 MiB. Returns `201 {"recording_id": "..."}`. Errors: `403 voice_session_disabled`, `403 sign_in_required` (a guest: their id is dropped at sign-in, so nobody could delete the audio), `403 recording_not_consented` (the session setup had `record: false`), `403 session_forbidden` (not the user's session), `404 attempt_not_found`, `409 recordings_deleted` (the user deleted their recordings, or their account, while this upload ran; nothing was kept), `409 recording_deleted` (the user deleted this take's recording; nothing was kept), `413 recording_too_large` (checked before the whole body is read), `415 unsupported_media_type`, `422 empty_recording` or form validation.
 
 ### DELETE /api/voice/recordings
 
@@ -2340,7 +2342,7 @@ Behind the session gate (`403 voice_session_disabled` while `VOICE_SESSION_OPEN`
 - **Eligible** (`reason`): `admin`; `paid` (the gen account has `total_spent > 0` or a purchase credit transaction: `stripe_purchase`, `iap_purchase` or legacy `purchase`); `history` (≥ 1,000 listens summed over `user_songs.playcount`, or ≥ 200 songs played at least once); otherwise `not_eligible`. Guests are never eligible.
 - **Picks**: known songs with a community karaoke version, not hidden or marked "would not sing", not already in voice.db and not already in the fetch queue (any source, any status).
 - **Cap**: 20 songs per user per rolling 30 days (`VOICE_PERSONAL_CAP`, `VOICE_PERSONAL_WINDOW_DAYS`); a request is trimmed to what is left. Admins are exempt.
-- **Budget**: a global monthly (UTC) budget on the estimated spend, `VOICE_MONTHLY_BUDGET_USD` (20.0) at `VOICE_EST_COST_PER_SONG_USD` (0.027) per newly queued song. A request is trimmed to the songs the budget can still take; admins are not exempt.
+- **Budget**: a global monthly (UTC) budget on the estimated spend, `VOICE_MONTHLY_BUDGET_USD` (20.0) at `VOICE_EST_COST_PER_SONG_USD` (0.027) per newly queued song. A request is trimmed to the songs the budget can still take; admins are not exempt. It counts the estimate at request time; songs that later fail are not refunded.
 
 #### GET /api/voice/personal-pool
 
@@ -2353,13 +2355,15 @@ Behind the session gate (`403 voice_session_disabled` while `VOICE_SESSION_OPEN`
   "next_allowed_at": "2026-11-20T19:04:11.123456Z" | null,
   "cap": 20,
   "used": 20,
+  "budget_paused": false,
+  "budget_resets_at": "2026-12-01T00:00:00Z" | null,
   "batches": [
     {"batch_id": "4f1c…", "requested_at": "2026-10-21T19:04:11.123456Z", "total": 20, "ready": 12, "status": "queued | running | done"}
   ]
 }
 ```
 
-`used` is the songs requested in the last 30 days. `next_allowed_at` is set only while nothing is left (when enough of the oldest batches leave the window for one more song); always `null` for admins. `batches` are newest first. `ready` counts songs analysed and present in the voice.db the API has loaded (the session can offer them). `status`: `done` once every song is analysed or failed, `running` once any is past queued, else `queued`.
+`used` is the songs requested in the last 30 days. `next_allowed_at` is set only while nothing is left (when enough of the oldest batches leave the window for one more song); always `null` for admins. `budget_paused` (since v0.39.0) is true while everyone's shared monthly budget can't take one more song: a request would be refused until `budget_resets_at`. `batches` are newest first. `ready` counts songs analysed and present in the voice.db the API has loaded (the session can offer them). `status`: `done` once every song is analysed or failed, `running` once any is past queued, else `queued`.
 
 #### POST /api/voice/personal-pool
 
@@ -2373,7 +2377,8 @@ Refusals (`detail` is an object):
 | `429` | `{"reason": "cap", "next_allowed_at": "2026-11-20T19:04:11.123456+00:00"}` | No songs left in the window |
 | `409` | `{"reason": "nothing_to_add"}` | No known song qualifies |
 | `409` | `{"reason": "concurrent_request"}` | Another request of yours kept committing first; retry |
-| `503` | `{"reason": "budget_paused"}` | This month's budget can't take a single new song; resumes next month |
+| `503` | `{"reason": "budget_paused", "resets_at": "2026-12-01T00:00:00+00:00"}` | This month's budget can't take a single new song; resumes at `resets_at` |
+| `503` | `{"reason": "busy"}` | Too many users asked at once; nothing was queued or charged, try again in a minute |
 
 `403 voice_session_disabled` and `503 warming_up` (catalog not loaded) keep their plain-string `detail`.
 

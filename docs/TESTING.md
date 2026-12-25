@@ -264,6 +264,10 @@ FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 GOOGLE_CLOUD_PROJECT=bench-heavy PYTHONPA
   python scripts/bench_heavy_user.py --rows 50000 --catalog-dir .local-stack/catalog --index-dir .local-stack/song-index
 ```
 
+`scripts/bench_voice_heavy_user.py` (same arguments) plays a voice session as that user and times each call, with the whole-collection reads it made. With the snapshot a warm `next` takes about 1 s and the result 1.4 s (before: 8.8 s and 18 s, same Mac). While the snapshot is `stale` (a big import not yet rebuilt) they still cost the old times.
+
+`backend/tests/test_voice_pool_budget_concurrency.py` runs a crowd of personal-pool requests; its last test needs `FIRESTORE_EMULATOR_HOST`.
+
 ## Search local stack
 
 `scripts/search-local-stack.sh` is a thin wrapper for `scripts/local-stack.sh <cmd> --search-only`: just the search service on :8020 (no Firestore, no catalog, gen not required except for `/resolve`). Everything below applies to it and to the full stack's search half.

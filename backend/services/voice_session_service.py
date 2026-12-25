@@ -61,6 +61,7 @@ CPU work (pool index, posterior rebuild, candidate scoring) runs in ``asyncio.to
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import threading
 import uuid
@@ -138,6 +139,9 @@ NOT_EMBEDDABLE_GLOBAL_REPORTS = 2  # distinct users reporting a version unplayab
 REPORTERS_FIELD = "not_embeddable_by"  # voice_version_stats: signed-in reporters (they count toward the threshold)
 GUEST_REPORTERS_FIELD = "not_embeddable_by_guests"  # guest reporters: hidden for them only, never counted
 _CREATE_RETRIES = 3
+# The type of a result resting on nothing (no song with range evidence, no earlier profile): the flat prior's "top"
+# type is just the first in the list. The app shows a type it doesn't know as "Your voice type", with no name.
+UNKNOWN_TYPE = "unknown"
 
 
 class VoiceSessionError(Exception):
@@ -368,7 +372,10 @@ def summarize(
     done_reason: DoneReason | None = check(state) or session.get("done_reason")
     # summary() reads "not warm now" as "never warm"; warmth can step down mid-session, so use ever-warm.
     state.warmth = "warm" if _ever_warm(session, attempts) else state.warmth
-    return state, done_reason, summary(state, done_reason)
+    s = summary(state, done_reason)
+    if state.range_attempts < 1 and not session.get("prior_profile"):
+        s = dataclasses.replace(s, voice_type=UNKNOWN_TYPE, between=None)
+    return state, done_reason, s
 
 
 def summary_out(
@@ -1302,6 +1309,7 @@ class VoiceSessionService:
             comfort_source=s.comfort_source,
             falsetto_high=s.falsetto_high,
             attempts=state.attempts,
+            evidence_attempts=state.range_attempts,
             partial=done_reason != "confident",
             improve_hint=s.improve_hint,
             done_reason=done_reason,

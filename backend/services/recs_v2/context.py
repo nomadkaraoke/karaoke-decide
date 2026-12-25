@@ -172,7 +172,8 @@ def row_key(reader: CatalogReader, d: dict[str, Any], kn_keys: dict[int, str]) -
 def row_song_map_key(d: dict[str, Any], kn_keys: dict[int, str]) -> str | None:
     """``row_key``'s key alone, without looking up whether the song has a karaoke version."""
     if "_k" in d:
-        return d["_k"]
+        key: str | None = d["_k"]
+        return key
     kn_id = _kn_id(d.get("song_id"))
     if kn_id is not None and kn_id in kn_keys:
         return kn_keys[kn_id]

@@ -713,12 +713,28 @@ def test_result_with_zero_attempts_is_partial(client: TestClient, fs: RouteFires
     res = r.json()
     assert res["partial"] is True and res["confidence_label"] == "low"
     assert res["attempts"] == 0 and res["profile_saved"] is False
-    assert res["voice_type"] in ("bass", "baritone", "tenor", "alto", "mezzo", "soprano")
+    assert (res["voice_type"], res["between"], res["evidence_attempts"]) == ("unknown", None, 0)
     assert res["low"] <= res["comfort_low"] <= res["comfort_high"] <= res["high"]
     assert res["suited"] == [] and res["loved"] == []
     assert res["improve_hint"] in ("sing_higher_warm", "sing_lower", "more_songs")
     assert fs.cols["voice_sessions"][sid]["state"] == "done"
     assert client.get(f"/api/voice/sessions/{sid}/next").status_code == 409
+
+
+def test_no_type_is_named_without_evidence(client: TestClient, fs: RouteFirestore) -> None:
+    """One barely known song says nothing about range: naming a type would be a guess. One known song does."""
+    sid = _create(client)
+    _post_attempt(client, sid, _attempt(_next(client, sid), 0, _quiz(knew="barely")))
+    res = client.get(f"/api/voice/sessions/{sid}/result").json()
+    assert (res["voice_type"], res["confidence_label"]) == ("unknown", "low")
+    assert (res["attempts"], res["evidence_attempts"], res["profile_saved"]) == (1, 0, False)
+    assert fs.cols["voice_sessions"][sid]["result_summary"]["voice_type"] == "unknown"
+
+    sid = _create(client)
+    _post_attempt(client, sid, _attempt(_next(client, sid), 0))
+    res = client.get(f"/api/voice/sessions/{sid}/result").json()
+    assert res["voice_type"] != "unknown" and res["confidence_label"] == "low"
+    assert (res["attempts"], res["evidence_attempts"]) == (1, 1)
 
 
 def test_result_type_from_profile_prior_and_loved(client: TestClient, fs: RouteFirestore) -> None:

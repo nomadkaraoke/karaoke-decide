@@ -733,7 +733,7 @@ def test_a_guests_recording_is_refused(make_client: MakeClient, fs: RouteFiresto
 async def test_upload_racing_account_deletion_leaves_nothing(bucket: FakeBucket) -> None:
     """The erasure removed the session and attempt while the audio was being stored: nobody could ever delete it."""
 
-    class ErasableFirestore(RacingFirestore, FakeFirestore):
+    class ErasableFirestore(RacingFirestore, FakeFirestore):  # type: ignore[misc]
         pass
 
     rfs = ErasableFirestore()

@@ -112,7 +112,7 @@ def _sessions(fs: VoiceFs, voice_store: VoiceDataStore) -> VoiceSessionService:
         async def recommend(self, *_: Any, **__: Any) -> Any:
             raise RuntimeError("not under test")
 
-    return VoiceSessionService(fs, voice_store, store, feedback, VoiceProfileService(fs), NoRecs())  # type: ignore[arg-type]
+    return VoiceSessionService(fs, voice_store, store, feedback, VoiceProfileService(fs), NoRecs())
 
 
 async def _sing(svc: VoiceSessionService, user: User, sid: str, n: int, **quiz: Any) -> str:
@@ -224,7 +224,7 @@ async def test_the_result_of_an_unsaved_profile_uses_the_snapshot(fs: VoiceFs, s
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(ctx_mod, "read_user_songs", counted)
         mp.setattr("backend.services.recs_v2.service._rank", lambda *_: [])
-        recs = RecommendationServiceV2(fs, Store(), feedback)  # type: ignore[arg-type]
+        recs = RecommendationServiceV2(fs, Store(), feedback)
         from backend.services.voice_profile_service import VoiceProfileOut
 
         profile = VoiceProfileOut.model_validate(
@@ -233,7 +233,7 @@ async def test_the_result_of_an_unsaved_profile_uses_the_snapshot(fs: VoiceFs, s
              "evidence_count": 3, "session_id": "s", "measured_at": T0, "updated_at": T0}
         )  # fmt: skip
         for sort in ("best", "fit"):
-            await recs.recommend(User(id=USER), RecFilters(singable=True), sort, profile=profile)  # type: ignore[arg-type]
+            await recs.recommend(User(id=USER), RecFilters(singable=True), sort, profile=profile)
     assert calls == 0 and fs.full_reads == 1
 
 
@@ -243,7 +243,7 @@ async def test_the_result_of_an_unsaved_profile_uses_the_snapshot(fs: VoiceFs, s
 def _pool(fs: VoiceFs, voice_store: VoiceDataStore, store: Any = None) -> vps.VoicePoolService:
     feedback = SongFeedbackService(fs, lambda _key: None)
     settings = BackendSettings(environment="development", google_cloud_project="test-project")
-    return vps.VoicePoolService(fs, voice_store, store or Store(), feedback, settings)  # type: ignore[arg-type]
+    return vps.VoicePoolService(fs, voice_store, store or Store(), feedback, settings)
 
 
 async def test_pool_status_and_request_do_not_read_every_row_each_time(
