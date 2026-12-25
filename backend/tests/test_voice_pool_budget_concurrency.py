@@ -138,7 +138,8 @@ async def test_a_double_tap_stays_within_the_users_cap() -> None:
     fs = ContendedFirestore()
     kinds, songs = await _crowd(_pool(fs), [_user(1)] * 6)
     assert songs == 20 and kinds["ok"] == 1
-    assert set(kinds) <= {"ok", "cap", "concurrent_request", "busy"}
+    # "nothing_to_add": a tap that read the cap before the first batch committed and the queue after it.
+    assert set(kinds) <= {"ok", "cap", "concurrent_request", "busy", "nothing_to_add"}
 
 
 @pytest.mark.parametrize(
