@@ -162,6 +162,8 @@ Measured in the production image (local, `--cpus=1`): uvicorn + app import went 
 
 ## Voice pool (Phase 3d)
 
+The voice session is open to every signed-in user since v0.40.0 (`VOICE_SESSION_OPEN=true` in both CI's deploy flags and Pulumi; the `/api/admin/voice/*` routes stay admin-only). To close it to all but admins, set it to `false` in both and deploy.
+
 The voice session plays from a shared pool of about 1,000 songs with per-song vocal markers. Four
 Cloud Run jobs build it; the API reads only the published `voice.db`. Runbook:
 [VOICE-POOL.md](VOICE-POOL.md).
