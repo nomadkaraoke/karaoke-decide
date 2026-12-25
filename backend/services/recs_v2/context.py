@@ -159,18 +159,29 @@ def row_key(reader: CatalogReader, d: dict[str, Any], kn_keys: dict[int, str]) -
     (``user_songs_snapshot.derive_rows``)."""
     if "_k" in d:
         return (d["_k"], bool(d["_hk"])) if d["_k"] is not None else None
-    artist, title = d.get("artist") or "", d.get("title") or ""
     kn_id = _kn_id(d.get("song_id"))
-    key: str | None = kn_keys.get(kn_id) if kn_id is not None else None
-    if key is not None:
-        return key, True
-    stored = d.get("song_key")
-    key = str(stored) if isinstance(stored, str) and stored else None
-    if key is None and artist and title:
-        key = song_key(artist, title)
+    if kn_id is not None and kn_id in kn_keys:
+        return kn_keys[kn_id], True
+    key = row_song_map_key(d, kn_keys)
     if key is None:
         return None
+    artist, title = d.get("artist") or "", d.get("title") or ""
     return key, reader.has_karaoke_key(key) or reader.match_kn(artist, title) is not None
+
+
+def row_song_map_key(d: dict[str, Any], kn_keys: dict[int, str]) -> str | None:
+    """``row_key``'s key alone, without looking up whether the song has a karaoke version."""
+    if "_k" in d:
+        key: str | None = d["_k"]
+        return key
+    kn_id = _kn_id(d.get("song_id"))
+    if kn_id is not None and kn_id in kn_keys:
+        return kn_keys[kn_id]
+    stored = d.get("song_key")
+    if isinstance(stored, str) and stored:
+        return stored
+    artist, title = d.get("artist") or "", d.get("title") or ""
+    return song_key(artist, title) if artist and title else None
 
 
 def row_artist_key(d: dict[str, Any]) -> str:
@@ -284,12 +295,14 @@ async def build_context(
     shared: bool = False,
     catalog_run: str | None = None,
 ) -> UserContextV2:
-    """``shared`` accepts a heavy user's snapshot (current on every instance) or else the instance's
-    shared ``user_songs`` read, up to its TTL old when another instance wrote; the default reads the
-    rows afresh, as a flow reading back its own writes must."""
+    """``shared`` accepts a heavy user's snapshot, even while a bulk write is waiting for its rebuild, or
+    else the instance's shared ``user_songs`` read, up to its TTL old when another instance wrote. The
+    default is for a flow reading back its own writes (voice sessions, the voice pool): the snapshot only
+    while it is exact, else the rows read afresh. Pass ``catalog_run``, or a heavy user's snapshot looks
+    out of date and is refreshed for nothing."""
 
     async def songs_and_names() -> tuple[_SongMap, dict[str, str]]:
-        view = await SNAPSHOTS.view(firestore, reader, catalog_run, user_id) if shared else None
+        view = await SNAPSHOTS.view(firestore, reader, catalog_run, user_id, exact=not shared)
         if view is not None:
             return view.song_map, view.names
         rows = await read_user_songs(firestore, user_id, fresh=not shared)

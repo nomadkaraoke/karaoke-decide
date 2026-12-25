@@ -14,7 +14,8 @@ So, per instance:
 
 A write through ``FirestoreService`` on this instance drops the user's rows, so readers see their own
 writes. Another instance (or a job) only catches up when its ``ttl_s`` ends; callers that can't accept
-that (voice sessions, which read back their own labels) pass ``fresh=True``.
+that (voice sessions, which read back their own labels) pass ``fresh=True``; for a heavy user they use
+the exact snapshot (``user_songs_snapshot``) and only read the rows while it is stale.
 
 The rows are shared between requests: treat them as read-only.
 """

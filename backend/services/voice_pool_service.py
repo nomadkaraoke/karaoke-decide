@@ -15,7 +15,10 @@ docs, voice.db and BigQuery rows carry ``source = 'personal'`` and a batch id, n
   alerted_80_budget, updated_at}``, the month's estimated personal spend. One transaction reads it, trims the
   not-yet-queued picks to what ``voice_monthly_budget_usd`` can still take (none fit and nothing free: 503
   ``budget_paused``, a WARNING) and writes the batch, the queue docs and the new total, so concurrent requests
-  can't both slip past the budget. The first request each month that takes the total to
+  can't both slip past the budget. That one doc is every request's, so a crowd contends for it: a commit
+  Firestore gives up on is retried with backoff, then refused (503 ``busy``, nothing queued). What counts is the
+  estimate at request time; songs that fail later are not refunded (they may have used the GPU). The status says
+  ``budget_paused`` and ``budget_resets_at`` (the next month, UTC), as the refusal's ``resets_at`` does. The first request each month that takes the total to
   ``BUDGET_ALERT_FRACTION`` of the budget logs ONE ERROR (``alerted_80``); ``alerted_80_budget`` is the budget it
   fired for, so raising the budget re-arms it.
 
@@ -34,10 +37,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
 import uuid
-from collections.abc import Sequence
+import weakref
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from backend.config import BackendSettings
 from backend.models.voice_personal_pool import (
@@ -49,17 +55,25 @@ from backend.models.voice_personal_pool import (
     PersonalPoolOut,
     VoiceCostsOut,
 )
-from backend.services.firestore_service import FirestoreService
+from backend.services.firestore_service import FirestoreService, is_contention
 from backend.services.recs_v2 import weights as w
-from backend.services.recs_v2.context import HiddenKeysProvider, UserContextV2, build_context
-from backend.services.song_feedback_service import USER_SONGS_COLLECTION
+from backend.services.recs_v2.context import (
+    HiddenKeysProvider,
+    UserContextV2,
+    build_context,
+    row_kn_keys,
+    row_song_map_key,
+)
+from backend.services.user_songs_cache import read_user_songs
+from backend.services.user_songs_snapshot import SNAPSHOTS
 from backend.services.voice_data_store import VoiceDataUnavailable, VoiceReader
 from karaoke_decide.catalog.reader import CatalogReader
 from karaoke_decide.core.models import User
-from karaoke_decide.song_search.text_normalize import song_key
 from karaoke_decide.voice_pool.queue import FETCH_COLLECTION, pool_id, queue_doc
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 BATCHES_COLLECTION = "voice_personal_batches"
 BUDGET_COLLECTION = "voice_personal_budget"  # voice_personal_budget/{YYYY-MM}: the month's estimated spend
@@ -69,6 +83,9 @@ HISTORY_LISTENS = 1000
 HISTORY_SONGS = 200
 BUDGET_ALERT_FRACTION = 0.8
 _REQUEST_RETRIES = 3
+QUEUE_CHECK_CHUNK = 100  # candidates looked up in the fetch queue at a time (a big library has thousands)
+COMMIT_RETRIES = 6  # commits given up as contended by Firestore's client (each already tried 5 times)
+COMMIT_BACKOFF_S = 0.25  # doubles each retry, with jitter
 _DONE = frozenset({"analysed", "failed"})
 
 
@@ -101,8 +118,8 @@ class NothingToAddError(PersonalPoolError):
 class BudgetPausedError(PersonalPoolError):
     status_code, reason = 503, "budget_paused"
 
-    def __init__(self, spent: float) -> None:
-        super().__init__()
+    def __init__(self, spent: float, resets_at: datetime) -> None:
+        super().__init__(resets_at=resets_at.isoformat())
         self.spent = spent  # the month's estimate before the refused batch (for the WARNING)
 
 
@@ -110,6 +127,12 @@ class ConcurrentRequestError(PersonalPoolError):
     """Another request of the same user kept winning the race (``_REQUEST_RETRIES`` times)."""
 
     status_code, reason = 409, "concurrent_request"
+
+
+class PoolBusyError(PersonalPoolError):
+    """So many users asked at once that the budget write kept losing the race. Nothing was queued: ask again."""
+
+    status_code, reason = 503, "busy"
 
 
 class _StaleError(Exception):
@@ -121,6 +144,12 @@ class VoiceStoreProvider(Protocol):
 
 
 class CatalogReaderProvider(Protocol):
+    @property
+    def run(self) -> str | None: ...
+
+    @property
+    def reader(self) -> CatalogReader | None: ...
+
     def require(self) -> CatalogReader: ...
 
 
@@ -134,6 +163,24 @@ def month_key(now: datetime) -> str:
 def _next_month(month: str) -> str:
     year, mon = (int(p) for p in month.split("-"))
     return f"{year + mon // 12:04d}-{mon % 12 + 1:02d}"
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _month_end(now: datetime) -> datetime:
+    """When the next month's budget starts (UTC)."""
+    year, mon = (int(p) for p in _next_month(month_key(now)).split("-"))
+    return datetime(year, mon, 1, tzinfo=UTC)
+
+
+_commit_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _commit_lock() -> asyncio.Lock:
+    """One batch commit at a time per instance, so only other instances contend for the budget doc."""
+    return _commit_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
 
 
 def _as_utc(value: Any) -> datetime | None:
@@ -176,10 +223,23 @@ def _paid(gen_user: dict[str, Any] | None) -> bool:
     return isinstance(txns, list) and any(isinstance(t, dict) and t.get("reason") in PAID_REASONS for t in txns)
 
 
-def eligibility_from(user: User, gen_user: dict[str, Any] | None, songs: Sequence[dict[str, Any]]) -> EligibilityOut:
+@dataclass(frozen=True)
+class ListeningHistory:
+    """What the pool reads from the user's ``user_songs`` rows. A heavy user's snapshot carries it."""
+
+    listens: int  # sum of playcounts
+    played: int  # rows played at least once
+    playcounts: dict[str, int]  # song_key -> playcount (max over rows)
+
+
+def play_totals(rows: Sequence[dict[str, Any]]) -> tuple[int, int]:
+    """``(listens, rows played at least once)``."""
+    plays = [p for p in (w.to_int(d.get("playcount")) for d in rows) if p is not None and p >= 1]
+    return sum(plays), len(plays)
+
+
+def eligibility_from(user: User, gen_user: dict[str, Any] | None, listens: int, played: int) -> EligibilityOut:
     """Admin, else paid (gen), else history; guests are never eligible (see module doc)."""
-    plays = [p for p in (w.to_int(d.get("playcount")) for d in songs) if p is not None and p >= 1]
-    listens, played = sum(plays), len(plays)
     reason: EligibilityReason
     if user.is_admin:
         reason = "admin"
@@ -215,24 +275,17 @@ def cap_usage(
     return used, None  # pragma: no cover  (left reaches 0 < cap)
 
 
-def _kn_id(song_id: object) -> int | None:
-    s = str(song_id or "")
-    return int(s) if s.isdigit() else None
-
-
-def song_playcounts(reader: CatalogReader, docs: Sequence[dict[str, Any]]) -> dict[str, int]:
-    """``{song_key: playcount}`` (max over rows), keyed as ``build_context`` keys known songs."""
-    kn_keys = reader.kn_song_keys([i for i in (_kn_id(d.get("song_id")) for d in docs) if i is not None])
+def listening_history(reader: CatalogReader, rows: list[dict[str, Any]]) -> ListeningHistory:
+    """The rows' totals and per-song playcounts, keyed as ``build_context`` keys known songs. Synchronous
+    SQLite and normalisation: run off the event loop."""
+    kn_keys = row_kn_keys(reader, rows)
     out: dict[str, int] = {}
-    for d in docs:
-        kn_id = _kn_id(d.get("song_id"))
-        key = kn_keys.get(kn_id) if kn_id is not None else None
-        if key is None and d.get("artist") and d.get("title"):
-            key = song_key(d["artist"], d["title"])
+    for d in rows:
         plays = w.to_int(d.get("playcount"))
+        key = row_song_map_key(d, kn_keys) if plays else None
         if key and plays:
             out[key] = max(out.get(key, 0), plays)
-    return out
+    return ListeningHistory(*play_totals(rows), out)
 
 
 def personal_candidates(
@@ -305,15 +358,22 @@ class VoicePoolService:
         matches = await self._fs.query_documents(GEN_USERS_COLLECTION, filters=[("email", "==", email)], limit=1)
         return matches[0] if matches else None
 
-    async def _user_songs(self, user_id: str) -> list[dict[str, Any]]:
-        return await self._fs.query_documents(USER_SONGS_COLLECTION, filters=[("user_id", "==", user_id)])
+    async def _snapshot_history(self, reader: CatalogReader, user_id: str) -> ListeningHistory | None:
+        view = await SNAPSHOTS.view(self._fs, reader, self._catalog.run, user_id)
+        return view.history if view is not None else None
 
-    async def _eligibility(self, user: User, songs: Sequence[dict[str, Any]]) -> EligibilityOut:
+    async def _eligibility(self, user: User, listens: int, played: int) -> EligibilityOut:
         gen_user = None if user.is_admin or user.is_guest else await self._gen_user(user.email)
-        return eligibility_from(user, gen_user, songs)
+        return eligibility_from(user, gen_user, listens, played)
 
     async def eligibility(self, user: User) -> EligibilityOut:
-        return await self._eligibility(user, await self._user_songs(user.id))
+        """The app asks on every visit to Me, so a heavy user's snapshot or the shared projected read
+        answers, never every whole row. Never waits for catalog.db (``require`` can load it in the request)."""
+        reader = self._catalog.reader
+        history = await self._snapshot_history(reader, user.id) if reader is not None else None
+        if history is not None:
+            return await self._eligibility(user, history.listens, history.played)
+        return await self._eligibility(user, *play_totals(await read_user_songs(self._fs, user.id)))
 
     async def _batches(self, user_id: str) -> list[dict[str, Any]]:
         return await self._fs.query_documents(BATCHES_COLLECTION, filters=[("user_id", "==", user_id)])
@@ -323,8 +383,13 @@ class VoicePoolService:
     async def status(self, user: User) -> PersonalPoolOut:
         """``GET /api/voice/personal-pool``: eligibility, the cap, and each batch's progress (newest first)."""
         s = self._settings
-        elig, batches = await asyncio.gather(self.eligibility(user), self._batches(user.id))
-        used, next_at = cap_usage(batches, datetime.now(UTC), s.voice_personal_cap, s.voice_personal_window_days)
+        now = _now()
+        elig, batches, month = await asyncio.gather(
+            self.eligibility(user), self._batches(user.id), self._fs.get_document(BUDGET_COLLECTION, month_key(now))
+        )
+        spent = float((month or {}).get("est_cost_usd") or 0.0)
+        paused = songs_that_fit(spent, s.voice_monthly_budget_usd, s.voice_est_cost_per_song_usd) == 0
+        used, next_at = cap_usage(batches, now, s.voice_personal_cap, s.voice_personal_window_days)
         batches.sort(key=lambda b: _as_utc(b.get("requested_at")) or datetime.min.replace(tzinfo=UTC), reverse=True)
         keys = list(dict.fromkeys(k for b in batches for k in b.get("song_keys") or []))
         docs = await self._fs.get_many(FETCH_COLLECTION, [pool_id(k) for k in keys])
@@ -359,6 +424,8 @@ class VoicePoolService:
             next_allowed_at=None if user.is_admin else next_at,
             cap=s.voice_personal_cap,
             used=used,
+            budget_paused=paused,
+            budget_resets_at=_month_end(now) if paused else None,
             batches=out,
         )
 
@@ -368,37 +435,61 @@ class VoicePoolService:
         """``POST /api/voice/personal-pool``: queue the user's next batch (see module doc).
 
         Raises ``NotEligibleError``, ``CapReachedError``, ``NothingToAddError``, ``BudgetPausedError``,
-        ``CatalogUnavailable`` (503 warming_up)."""
-        songs = await self._user_songs(user.id)
-        elig = await self._eligibility(user, songs)
-        if not elig.eligible:
+        ``PoolBusyError``, ``CatalogUnavailable`` (503 warming_up)."""
+        if not (await self.eligibility(user)).eligible:
             raise NotEligibleError()
         reader = await asyncio.to_thread(self._catalog.require)  # CatalogUnavailable -> 503 warming_up
-        playcounts = await asyncio.to_thread(song_playcounts, reader, songs)
+        history = await self._snapshot_history(reader, user.id)
+        if history is None:
+            rows = await read_user_songs(self._fs, user.id)
+            history = await asyncio.to_thread(listening_history, reader, rows)
         for _ in range(_REQUEST_RETRIES):
             try:
-                return await self._request_once(user, reader, playcounts)
+                return await self._request_once(user, reader, history.playcounts)
             except _StaleError:
                 continue
         raise ConcurrentRequestError()
+
+    async def _not_queued(self, candidates: Sequence[tuple[str, str, str]], n: int) -> list[tuple[str, str, str]]:
+        """The first ``n`` candidates not in the fetch queue, looked up a chunk at a time."""
+        picks: list[tuple[str, str, str]] = []
+        for start in range(0, len(candidates), QUEUE_CHECK_CHUNK):
+            chunk = candidates[start : start + QUEUE_CHECK_CHUNK]
+            queued = await self._fs.get_many(FETCH_COLLECTION, [pool_id(k) for k, _, _ in chunk])
+            picks += [c for c in chunk if pool_id(c[0]) not in queued]
+            if len(picks) >= n:
+                break
+        return picks[:n]
+
+    async def _commit(self, create: Callable[[Any], Awaitable[_T]]) -> _T:
+        """Run the transaction, again after a pause while other users' requests keep winning the budget doc."""
+        for attempt in range(COMMIT_RETRIES):
+            try:
+                async with _commit_lock():
+                    return await self._fs.run_transaction(create)
+            except Exception as e:
+                if not is_contention(e):
+                    raise
+            if attempt + 1 < COMMIT_RETRIES:
+                await asyncio.sleep(COMMIT_BACKOFF_S * 2**attempt * random.uniform(0.5, 1.5))  # noqa: S311
+        logger.warning("Voice personal pool: a request gave up after %d contended commits", COMMIT_RETRIES)
+        raise PoolBusyError()
 
     async def _request_once(
         self, user: User, reader: CatalogReader, playcounts: dict[str, int]
     ) -> PersonalBatchCreated:
         s = self._settings
-        now = datetime.now(UTC)
+        now = _now()
         batches = await self._batches(user.id)
         used, next_at = cap_usage(batches, now, s.voice_personal_cap, s.voice_personal_window_days)
         allowance = s.voice_personal_cap if user.is_admin else s.voice_personal_cap - used
         if allowance <= 0:
             raise CapReachedError(next_allowed_at=next_at.isoformat() if next_at else None)
 
-        ctx = await build_context(self._fs, reader, self._feedback, user.id)
+        ctx = await build_context(self._fs, reader, self._feedback, user.id, catalog_run=self._catalog.run)
         voice = self._voice_reader()
         candidates = await asyncio.to_thread(personal_candidates, ctx, reader, voice, playcounts)
-        in_queue = await self._fs.get_many(FETCH_COLLECTION, [pool_id(k) for k, _, _ in candidates])
-        queued = {k for k, _, _ in candidates if pool_id(k) in in_queue}
-        picks = [c for c in candidates if c[0] not in queued][:allowance]
+        picks = await self._not_queued(candidates, allowance)
         if not picks:
             raise NothingToAddError()
 
@@ -408,9 +499,12 @@ class VoicePoolService:
         per_song, budget_usd = s.voice_est_cost_per_song_usd, s.voice_monthly_budget_usd
 
         async def create(txn: Any) -> tuple[list[str], float, float, bool]:
+            last, *existing = await asyncio.gather(
+                txn.get(LAST_BATCH_COLLECTION, user.id),
+                *(txn.get(FETCH_COLLECTION, pool_id(k)) for k, _, _ in picks),
+            )
+            # Every user's request writes this one doc: read it last, so it is contended as briefly as possible.
             budget = await txn.get(BUDGET_COLLECTION, month) or {}
-            last = await txn.get(LAST_BATCH_COLLECTION, user.id)
-            existing = [await txn.get(FETCH_COLLECTION, pool_id(k)) for k, _, _ in picks]
             if last is not None and str(last.get("last_batch_id")) not in known_batches:
                 raise _StaleError
             spent = float(budget.get("est_cost_usd") or 0.0)
@@ -426,7 +520,7 @@ class VoicePoolService:
                     new += 1
                 kept.append((pick, doc))
             if not kept:
-                raise BudgetPausedError(spent)
+                raise BudgetPausedError(spent, _month_end(now))
             cost = round(new * per_song, 6)
             total = round(spent + cost, 6)
             alerted_for = _alerted_budget(budget, budget_usd)
@@ -468,7 +562,7 @@ class VoicePoolService:
             return [k for (k, _, _), _ in kept], cost, total, crossed
 
         try:
-            keys, cost, total, crossed = await self._fs.run_transaction(create)
+            keys, cost, total, crossed = await self._commit(create)
         except BudgetPausedError as e:
             logger.warning(
                 "Voice personal pool: a %d-song request refused, the $%.2f monthly budget for %s is used up "

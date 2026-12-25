@@ -70,6 +70,10 @@ class FakeCatalogStore:
         self._reader = reader
         self.run = "fixture-run"
 
+    @property
+    def reader(self) -> CatalogReader | None:
+        return self._reader
+
     def require(self) -> CatalogReader:
         if self._reader is None:
             raise CatalogUnavailable("warming_up")
@@ -713,12 +717,59 @@ def test_result_with_zero_attempts_is_partial(client: TestClient, fs: RouteFires
     res = r.json()
     assert res["partial"] is True and res["confidence_label"] == "low"
     assert res["attempts"] == 0 and res["profile_saved"] is False
-    assert res["voice_type"] in ("bass", "baritone", "tenor", "alto", "mezzo", "soprano")
+    assert (res["voice_type"], res["between"], res["evidence_attempts"]) == ("unknown", None, 0)
     assert res["low"] <= res["comfort_low"] <= res["comfort_high"] <= res["high"]
     assert res["suited"] == [] and res["loved"] == []
     assert res["improve_hint"] in ("sing_higher_warm", "sing_lower", "more_songs")
     assert fs.cols["voice_sessions"][sid]["state"] == "done"
     assert client.get(f"/api/voice/sessions/{sid}/next").status_code == 409
+
+
+def test_no_type_is_named_without_evidence(client: TestClient, fs: RouteFirestore) -> None:
+    """One barely known song says nothing about range: naming a type would be a guess. One known song does."""
+    sid = _create(client)
+    _post_attempt(client, sid, _attempt(_next(client, sid), 0, _quiz(knew="barely")))
+    res = client.get(f"/api/voice/sessions/{sid}/result").json()
+    assert (res["voice_type"], res["confidence_label"]) == ("unknown", "low")
+    assert (res["attempts"], res["evidence_attempts"], res["profile_saved"]) == (1, 0, False)
+    assert fs.cols["voice_sessions"][sid]["result_summary"]["voice_type"] == "unknown"
+
+    sid = _create(client)
+    _post_attempt(client, sid, _attempt(_next(client, sid), 0))
+    res = client.get(f"/api/voice/sessions/{sid}/result").json()
+    assert res["voice_type"] != "unknown" and res["confidence_label"] == "low"
+    assert (res["attempts"], res["evidence_attempts"]) == (1, 1)
+
+
+_PROFILE: dict[str, Any] = {
+    "low_midi": 57, "high_midi": 81, "comfort_low": 62, "comfort_high": 76, "voice_type": None,
+    "voice_type_between": None, "register": None, "confidence": "low", "method": "self",
+    "measured_at": "2026-10-20T10:00:00Z", "updated_at": "2026-10-20T10:00:00Z",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("over", "named"),
+    [
+        ({"register": "higher"}, False),  # "higher voice" doesn't say which: the top type would be a tie-break
+        ({"register": "middle"}, False),
+        ({"voice_type": "soprano"}, True),  # their own pick
+        ({"voice_type": "soprano", "method": "mic", "confidence": "high"}, True),
+        ({"register": "higher", "method": "mic", "confidence": "medium"}, True),  # a measured range
+    ],
+)
+def test_without_evidence_only_a_prior_that_says_which_names_a_type(
+    client: TestClient, fs: RouteFirestore, over: dict[str, Any], named: bool
+) -> None:
+    fs.cols["decide_users"][EMAIL_HASH]["voice_profile"] = {**_PROFILE, **over}
+    res = client.get(f"/api/voice/sessions/{_create(client)}/result").json()
+    assert (res["voice_type"] != "unknown") is named
+
+
+def test_a_prior_that_no_longer_validates_names_no_type(client: TestClient, fs: RouteFirestore) -> None:
+    sid = _create(client)
+    fs.cols["voice_sessions"][sid]["prior_profile"] = {**_PROFILE, "voice_type": "countertenor"}
+    assert client.get(f"/api/voice/sessions/{sid}/result").json()["voice_type"] == "unknown"
 
 
 def test_result_type_from_profile_prior_and_loved(client: TestClient, fs: RouteFirestore) -> None:

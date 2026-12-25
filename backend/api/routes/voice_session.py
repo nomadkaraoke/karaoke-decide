@@ -166,7 +166,8 @@ async def personal_pool(user: SessionUser, service: VoicePoolServiceDep) -> Pers
 @router.post("/personal-pool", response_model=PersonalBatchCreated, status_code=status.HTTP_201_CREATED)
 async def request_personal_pool(user: SessionUser, service: VoicePoolServiceDep) -> PersonalBatchCreated:
     """Queue up to ``cap`` of your best-known songs for analysis. Refusals: 403 ``not_eligible``, 429 ``cap``
-    (with ``next_allowed_at``), 409 ``nothing_to_add`` / ``concurrent_request``, 503 ``budget_paused``."""
+    (with ``next_allowed_at``), 409 ``nothing_to_add`` / ``concurrent_request``, 503 ``budget_paused``
+    (with ``resets_at``) / ``busy``."""
     return await _call(service.request(user))
 
 
@@ -245,6 +246,8 @@ async def upload_recording(
 ) -> RecordingCreated:
     if set((await request.form()).keys()) - _FORM_FIELDS:  # cached by FastAPI's own parse
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="unknown_form_fields")
+    if user.is_guest:  # a guest's id is dropped when they sign in: nobody could delete the audio any more
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="sign_in_required")
     content_type = (file.content_type or "").split(";")[0].strip().lower()
     try:
         recording_id = await service.upload(

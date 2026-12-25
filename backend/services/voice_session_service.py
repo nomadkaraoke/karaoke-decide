@@ -61,6 +61,7 @@ CPU work (pool index, posterior rebuild, candidate scoring) runs in ``asyncio.to
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import threading
 import uuid
@@ -138,6 +139,9 @@ NOT_EMBEDDABLE_GLOBAL_REPORTS = 2  # distinct users reporting a version unplayab
 REPORTERS_FIELD = "not_embeddable_by"  # voice_version_stats: signed-in reporters (they count toward the threshold)
 GUEST_REPORTERS_FIELD = "not_embeddable_by_guests"  # guest reporters: hidden for them only, never counted
 _CREATE_RETRIES = 3
+# The type of a result resting on nothing (no song with range evidence, no prior that names a type): the "top"
+# type is just the first in the list. The app shows a type it doesn't know as "Your voice type", with no name.
+UNKNOWN_TYPE = "unknown"
 
 
 class VoiceSessionError(Exception):
@@ -342,17 +346,26 @@ def _matching_attempt(
     return None
 
 
-def _prior(session: dict[str, Any]) -> Posterior:
+def _prior_profile(session: dict[str, Any]) -> VoiceProfileOut | None:
+    """The profile the session started from, or None without one that still validates."""
     raw = session.get("prior_profile")
-    profile: VoiceProfileOut | None = None
-    if raw:
-        try:
-            profile = VoiceProfileOut.model_validate(raw)
-        except ValidationError:
-            logger.warning(
-                "voice session %s: stored prior profile no longer validates; uniform prior", session.get("id")
-            )
-    return Posterior.from_profile(profile)
+    if not raw:
+        return None
+    try:
+        return VoiceProfileOut.model_validate(raw)
+    except ValidationError:
+        logger.warning("voice session %s: stored prior profile no longer validates; uniform prior", session.get("id"))
+        return None
+
+
+def _prior(session: dict[str, Any]) -> Posterior:
+    return Posterior.from_profile(_prior_profile(session))
+
+
+def _names_a_type(profile: VoiceProfileOut | None) -> bool:
+    """Whether the prior alone says which voice type: one was picked, or a range was measured. A self-reported
+    register ("higher voice") fits several equally, and the top one would only be a tie-break."""
+    return profile is not None and (profile.voice_type is not None or profile.method != "self")
 
 
 def rebuild_state(session: dict[str, Any], attempts: Sequence[dict[str, Any]]) -> SessionState:
@@ -368,7 +381,10 @@ def summarize(
     done_reason: DoneReason | None = check(state) or session.get("done_reason")
     # summary() reads "not warm now" as "never warm"; warmth can step down mid-session, so use ever-warm.
     state.warmth = "warm" if _ever_warm(session, attempts) else state.warmth
-    return state, done_reason, summary(state, done_reason)
+    s = summary(state, done_reason)
+    if state.range_attempts < 1 and not _names_a_type(_prior_profile(session)):
+        s = dataclasses.replace(s, voice_type=UNKNOWN_TYPE, between=None)
+    return state, done_reason, s
 
 
 def summary_out(
@@ -403,14 +419,8 @@ def _stored_setup(setup: SessionSetup) -> dict[str, Any]:
 
 def _prior_comfort(session: dict[str, Any]) -> tuple[int, int] | None:
     """The comfort band of the session's prior profile (frozen at setup), or None without a valid one."""
-    raw = session.get("prior_profile")
-    if not raw:
-        return None
-    try:
-        p = VoiceProfileOut.model_validate(raw)
-    except ValidationError:
-        return None  # _prior already logged it
-    return p.comfort_low, p.comfort_high
+    p = _prior_profile(session)
+    return (p.comfort_low, p.comfort_high) if p is not None else None
 
 
 def comfort_estimate(session: dict[str, Any], state: SessionState) -> ComfortEstimateOut:
@@ -725,7 +735,7 @@ class VoiceSessionService:
                 logger.warning("hidden_keys failed for %s; continuing with none hidden", user_id, exc_info=True)
                 hidden = set()
             return UserContextV2(user_id=user_id, hidden=hidden)
-        return await build_context(self._fs, reader, self._feedback, user_id)
+        return await build_context(self._fs, reader, self._feedback, user_id, catalog_run=self._catalog.run)
 
     # ------------------------------------------------------------ history
 
@@ -1302,6 +1312,7 @@ class VoiceSessionService:
             comfort_source=s.comfort_source,
             falsetto_high=s.falsetto_high,
             attempts=state.attempts,
+            evidence_attempts=state.range_attempts,
             partial=done_reason != "confident",
             improve_hint=s.improve_hint,
             done_reason=done_reason,

@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from backend.api.deps import get_firestore, get_settings
 from backend.api.routes.internal import router as internal_router
 from backend.config import BackendSettings
+from backend.services import firestore_service as fss
 from backend.services import user_songs_snapshot as uss
 from backend.services.catalog_store import CatalogUnavailable
 from backend.services.cloud_tasks_service import CloudTasksService
@@ -577,16 +578,51 @@ async def test_marker_is_a_no_op_for_a_user_without_a_snapshot() -> None:
     await fs._mark_user_songs_snapshot([f"{USER}:1"])
 
 
-async def test_marker_failure_never_fails_the_committed_write() -> None:
+@pytest.fixture
+def unmarked(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    pending: dict[str, object] = {}
+    monkeypatch.setattr(fss, "_unmarked", pending)
+    monkeypatch.setattr(fss, "MARKER_BACKOFF_S", 0)
+    return pending
+
+
+def _meta_updates(fs: FirestoreService, failures: int) -> list[dict[str, Any]]:
+    """Record the marker updates; the first ``failures`` of them fail."""
+    seen: list[dict[str, Any]] = []
+
+    async def update(_user: str, data: dict[str, Any]) -> None:
+        seen.append(data)
+        if len(seen) <= failures:
+            raise RuntimeError("unavailable")
+
+    fs._update_snapshot_meta = update  # type: ignore[method-assign,assignment]
+    return seen
+
+
+async def test_a_blip_is_retried_and_the_row_reported(unmarked: dict[str, object]) -> None:
     fs = FirestoreService(BackendSettings())
-    ref = MagicMock()
-
-    async def down(_: Any) -> None:
-        raise RuntimeError("unavailable")
-
-    ref.update = down
-    fs.collection = MagicMock(return_value=MagicMock(document=MagicMock(return_value=ref)))  # type: ignore[method-assign]
+    seen = _meta_updates(fs, failures=fss.MARKER_TRIES - 1)
     await fs._mark_user_songs_snapshot([f"{USER}:1"])
+    assert len(seen) == fss.MARKER_TRIES and "stale" not in seen[-1]
+    assert not unmarked and await fs.snapshot_marker_settled(USER)
+
+
+async def test_marker_failure_never_fails_the_committed_write_and_is_remembered(unmarked: dict[str, object]) -> None:
+    fs = FirestoreService(BackendSettings())
+    seen = _meta_updates(fs, failures=fss.MARKER_TRIES + 1)
+    await fs._mark_user_songs_snapshot([f"{USER}:1"])
+    assert list(unmarked) == [USER]
+    assert not await fs.snapshot_marker_settled(USER)  # still down
+    assert await fs.snapshot_marker_settled(USER)  # back: marked stale, since the ids are gone
+    assert seen[-1]["stale"] is True and not unmarked
+
+
+async def test_a_later_write_marks_stale_for_the_one_that_was_missed(unmarked: dict[str, object]) -> None:
+    fs = FirestoreService(BackendSettings())
+    seen = _meta_updates(fs, failures=fss.MARKER_TRIES)
+    await fs._mark_user_songs_snapshot([f"{USER}:1"])
+    await fs._mark_user_songs_snapshot([f"{USER}:2"])
+    assert seen[-1]["stale"] is True and not unmarked
 
 
 async def test_marker_groups_ids_by_user_and_goes_stale_when_the_list_is_full() -> None:

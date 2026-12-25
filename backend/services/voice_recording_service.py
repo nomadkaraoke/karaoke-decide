@@ -35,6 +35,8 @@ CONTENT_TYPES = {"audio/mp4": "m4a", "audio/wav": "wav"}
 DELETED_MARKER = "recording_deleted_at"  # on voice_attempts: the owner deleted this attempt's recording
 AUDIO_CHUNK = 256 * 1024  # streamed playback reads the object this much at a time
 _COPY = 1024 * 1024
+UNDO_TRIES = 4
+UNDO_BACKOFF_S = 0.25  # doubles each retry
 
 
 class RecordingError(Exception):
@@ -277,7 +279,7 @@ class VoiceRecordingService:
             },
         )
         attempt_id = f"{session_id}:{attempt_n}"
-        await self._fs.update_document(ATTEMPTS_COLLECTION, attempt_id, {"recording_id": recording_id})
+        linked = await self._link(attempt_id, recording_id)
 
         # A delete-all that ran while this upload was in flight may have missed the object, so undo it.
         purge = await self._fs.get_document(PURGES_COLLECTION, user_id)
@@ -287,19 +289,51 @@ class VoiceRecordingService:
         withdrawn = (current.get("setup") or {}).get("record") is not True
         # A delete-one of this very recording marks the attempt first, so the marker now means it ran mid-flight.
         deleted_one = bool((await self._fs.get_document(ATTEMPTS_COLLECTION, attempt_id) or {}).get(DELETED_MARKER))
-        purged = withdrawn or (purged_at is not None and purged_at >= started)
+        # Account deletion removes the attempt itself: left alone, the audio would have no owner to delete it.
+        purged = not linked or withdrawn or (purged_at is not None and purged_at >= started)
         if purged or deleted_one:
-            try:
-                await asyncio.to_thread(self._delete_blob, name)
-                await self._fs.delete_document(RECORDINGS_COLLECTION, recording_id)
-                await self._fs.update_document(ATTEMPTS_COLLECTION, attempt_id, {"recording_id": None})
-            except Exception:  # never a 500: the user's next delete sweeps what is left
-                logger.warning("could not fully undo recording %s after a delete", recording_id, exc_info=True)
+            await self._undo(name, recording_id, attempt_id, linked=linked)
             if purged:
                 raise RecordingsDeletedError(recording_id)
             logger.warning("voice upload undone: recording %s was deleted by its owner mid-upload", recording_id)
             raise RecordingDeletedError(recording_id)
         return recording_id
+
+    async def _undo(self, name: str, recording_id: str, attempt_id: str, *, linked: bool) -> None:
+        """Remove a just-stored recording its owner deleted meanwhile. Never raises.
+
+        ERROR (it pages a human) only when the audio itself can't be deleted: after an account deletion
+        nothing sweeps the user's objects again."""
+        erased = False
+        for attempt in range(UNDO_TRIES):
+            try:
+                await asyncio.to_thread(self._delete_blob, name)
+                erased = True
+                break
+            except Exception:
+                if attempt + 1 == UNDO_TRIES:
+                    logger.error("Could not delete voice recording %s, which its owner had deleted. Delete the object "
+                                 "by hand.", name, exc_info=True)  # fmt: skip
+                    break
+            await asyncio.sleep(UNDO_BACKOFF_S * 2**attempt)
+        if linked and not erased:
+            return  # the owner still sees it, and can delete it again
+        try:
+            await self._fs.delete_document(RECORDINGS_COLLECTION, recording_id)
+            if linked:
+                await self._fs.update_document(ATTEMPTS_COLLECTION, attempt_id, {"recording_id": None})
+        except Exception:
+            logger.warning("could not fully undo recording %s after a delete", recording_id, exc_info=True)
+
+    async def _link(self, attempt_id: str, recording_id: str) -> bool:
+        """Point the attempt at its recording; False when the attempt was erased meanwhile."""
+        try:
+            await self._fs.update_document(ATTEMPTS_COLLECTION, attempt_id, {"recording_id": recording_id})
+        except Exception:
+            if await self._fs.get_document(ATTEMPTS_COLLECTION, attempt_id) is not None:
+                raise
+            return False
+        return True
 
     async def delete_one(self, user_id: str, recording_id: str) -> None:
         """Erase one of the user's recordings: object (real erasure), doc and attempt link. Idempotent.

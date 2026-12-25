@@ -30,6 +30,16 @@ USER_SONGS = "user_songs"
 USER_SONGS_SNAPSHOT_META = "user_songs_snapshots"
 # A write of more ids than this marks the snapshot stale, rather than listing them.
 SNAPSHOT_BULK_WRITE_IDS = 50
+MARKER_TRIES = 3
+MARKER_BACKOFF_S = 0.1  # doubles each retry; the write's caller waits for it
+# Users with a committed write on this instance that their snapshot was never told of. The value identifies the
+# failure, so making up for one doesn't clear a later one.
+_unmarked: dict[str, object] = {}
+
+
+def _forget_unmarked(user_id: str, missed: object | None) -> None:
+    if missed is not None and _unmarked.get(user_id) is missed:
+        del _unmarked[user_id]
 
 
 def add_write_listener(listener: WriteListener) -> None:
@@ -40,6 +50,14 @@ def add_write_listener(listener: WriteListener) -> None:
 def _notify_write(collection: str, doc_ids: Sequence[str]) -> None:
     for listener in _write_listeners:
         listener(collection, doc_ids)
+
+
+def is_contention(exc: BaseException) -> bool:
+    """Whether a transaction failed because others kept changing what it read: ``Aborted`` from a read, or the
+    client library's ``ValueError`` once its own commit retries ran out."""
+    if isinstance(exc, ValueError):
+        return isinstance(exc.__cause__, api_exceptions.Aborted) or str(exc).startswith("Failed to commit transaction")
+    return isinstance(exc, api_exceptions.Aborted)
 
 
 class TransactionView:
@@ -101,29 +119,66 @@ class FirestoreService:
     async def _mark_user_songs_snapshot(self, doc_ids: Sequence[str]) -> None:
         """Report written rows to their users' snapshot meta docs. Doc ids are ``{user_id}:...``.
 
-        Users without a snapshot (nearly all) have no meta doc, and the update is a no-op. A failure
-        never fails the write that already committed; the snapshot's age limit bounds what it misses."""
+        Users without a snapshot (nearly all) have no meta doc, and the update is a no-op. A failure never
+        fails the write that already committed: it is retried, then remembered (``snapshot_marker_settled``)."""
         by_user: dict[str, list[str]] = {}
         for doc_id in doc_ids:
             by_user.setdefault(doc_id.split(":", 1)[0], []).append(doc_id)
 
         async def mark(user_id: str, ids: list[str]) -> None:
-            ref = self.collection(USER_SONGS_SNAPSHOT_META).document(user_id)
-            bulk = {"rev": firestore.Increment(1), "stale": True, "dirty_ids": []}
-            try:
-                if len(ids) > SNAPSHOT_BULK_WRITE_IDS:
-                    await ref.update(bulk)
-                    return
+            missed = _unmarked.get(user_id)  # an earlier write's ids are gone: only a rebuild covers them
+            for attempt in range(MARKER_TRIES):
                 try:
-                    await ref.update({"rev": firestore.Increment(1), "dirty_ids": firestore.ArrayUnion(ids)})
-                except api_exceptions.InvalidArgument:  # the list reached the document size limit
-                    await ref.update(bulk)
-            except api_exceptions.NotFound:
-                pass
-            except Exception:
-                logger.warning("user_songs snapshot marker failed for %s", user_id, exc_info=True)
+                    if missed is not None or len(ids) > SNAPSHOT_BULK_WRITE_IDS:
+                        await self._mark_snapshot_stale(user_id)
+                    else:
+                        await self._list_dirty_rows(user_id, ids)
+                    _forget_unmarked(user_id, missed)
+                    return
+                except Exception:
+                    if attempt + 1 == MARKER_TRIES:
+                        logger.warning("user_songs snapshot marker failed for %s", user_id, exc_info=True)
+                        break
+                await asyncio.sleep(MARKER_BACKOFF_S * 2**attempt)
+            _unmarked[user_id] = object()
 
         await asyncio.gather(*(mark(u, ids) for u, ids in by_user.items()))
+
+    async def _update_snapshot_meta(self, user_id: str, data: dict[str, Any]) -> None:
+        await self.collection(USER_SONGS_SNAPSHOT_META).document(user_id).update(data)
+
+    async def _list_dirty_rows(self, user_id: str, ids: list[str]) -> None:
+        try:
+            await self._update_snapshot_meta(
+                user_id, {"rev": firestore.Increment(1), "dirty_ids": firestore.ArrayUnion(ids)}
+            )
+        except api_exceptions.NotFound:
+            pass  # no snapshot
+        except api_exceptions.InvalidArgument:  # the list reached the document size limit
+            await self._mark_snapshot_stale(user_id)
+
+    async def _mark_snapshot_stale(self, user_id: str) -> None:
+        try:
+            await self._update_snapshot_meta(user_id, {"rev": firestore.Increment(1), "stale": True, "dirty_ids": []})
+        except api_exceptions.NotFound:
+            pass  # no snapshot
+
+    async def snapshot_marker_settled(self, user_id: str) -> bool:
+        """Whether every ``user_songs`` write this instance made for the user has reached their snapshot's meta doc.
+
+        A write whose marker failed is made up for here by marking the snapshot stale; False while that still
+        fails, when the snapshot must not be taken as exact. Only the instance that wrote knows: another one can
+        miss the row until this one gets the marker through (or, if it stops first, until the weekly rebuild)."""
+        missed = _unmarked.get(user_id)
+        if missed is None:
+            return True
+        try:
+            await self._mark_snapshot_stale(user_id)
+        except Exception:
+            logger.warning("user_songs snapshot marker still failing for %s", user_id, exc_info=True)
+            return False
+        _forget_unmarked(user_id, missed)
+        return user_id not in _unmarked
 
     async def get_document(self, collection: str, doc_id: str) -> dict[str, Any] | None:
         """Get a document by ID."""

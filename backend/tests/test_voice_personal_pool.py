@@ -199,7 +199,7 @@ def test_eligible_by_history_counts() -> None:
     user = User(id=USER_ID, email=EMAIL)
 
     def elig(rows: list[dict[str, Any]]) -> tuple[bool, str, int, int]:
-        e = vps.eligibility_from(user, None, rows)
+        e = vps.eligibility_from(user, None, *vps.play_totals(rows))
         return e.eligible, e.reason, e.listens, e.songs_with_plays
 
     assert elig([{"playcount": 999}]) == (False, "not_eligible", 999, 1)
@@ -207,8 +207,8 @@ def test_eligible_by_history_counts() -> None:
     assert elig([{"playcount": 1}] * 199 + [{"playcount": 0}, {}]) == (False, "not_eligible", 199, 199)
     assert elig([{"playcount": 1}] * 200) == (True, "history", 200, 200)
     # Admins first; guests never (throwaway accounts), whatever their history.
-    assert vps.eligibility_from(User(id="a", is_admin=True), None, []).reason == "admin"
-    assert vps.eligibility_from(User(id="g", is_guest=True), None, [{"playcount": 5000}]).eligible is False
+    assert vps.eligibility_from(User(id="a", is_admin=True), None, 0, 0).reason == "admin"
+    assert vps.eligibility_from(User(id="g", is_guest=True), None, 5000, 1).eligible is False
 
 
 def test_not_eligible(make_client: MakeClient, fs: RouteFirestore) -> None:
@@ -402,7 +402,9 @@ def test_budget_guard_pauses(client: TestClient, fs: RouteFirestore, caplog: pyt
         "alerted_80": True,
     }  # fmt: skip  (0.02 left: not one song fits)
     r = client.post(URL)
-    assert r.status_code == 503 and r.json() == {"detail": {"reason": "budget_paused"}}
+    assert r.status_code == 503
+    assert r.json() == {"detail": {"reason": "budget_paused", "resets_at": vps._month_end(vps._now()).isoformat()}}
+    assert client.get(URL).json()["budget_paused"] is True
     assert fs.col(BUDGET)[_month()]["est_cost_usd"] == 19.98 and not fs.cols.get(BATCHES)
     assert not fs.cols.get(FETCH_COLLECTION)
     assert any(r.levelno == logging.WARNING and "budget" in r.getMessage() for r in caplog.records)
