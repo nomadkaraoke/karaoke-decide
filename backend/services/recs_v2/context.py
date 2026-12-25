@@ -16,6 +16,7 @@ from typing import Any, Literal, Protocol
 
 from backend.services.firestore_service import FirestoreService
 from backend.services.recs_v2 import weights as w
+from backend.services.user_artists_cache import read_user_artists
 from backend.services.user_songs_cache import read_user_songs
 from backend.services.user_songs_snapshot import SNAPSHOTS
 from karaoke_decide.catalog.keys import artist_key
@@ -298,11 +299,12 @@ async def build_context(
     """``shared`` accepts a heavy user's snapshot, even while a bulk write is waiting for its rebuild, or
     else the instance's shared ``user_songs`` read, up to its TTL old when another instance wrote. The
     default is for a flow reading back its own writes (voice sessions, the voice pool): the snapshot only
-    while it is exact, else the rows read afresh. Pass ``catalog_run``, or a heavy user's snapshot looks
+    while it is exact, else the rows read afresh. It may take a long artist list from this instance's cache
+    (``user_artists_cache``): such a flow writes no artists. Pass ``catalog_run``, or a heavy user's snapshot looks
     out of date and is refreshed for nothing."""
 
     async def songs_and_names() -> tuple[_SongMap, dict[str, str]]:
-        view = await SNAPSHOTS.view(firestore, reader, catalog_run, user_id, exact=not shared)
+        view = await SNAPSHOTS.view(firestore, reader, catalog_run, user_id, exact=not shared, songs_only=not shared)
         if view is not None:
             return view.song_map, view.names
         rows = await read_user_songs(firestore, user_id, fresh=not shared)
@@ -312,7 +314,7 @@ async def build_context(
     user, (songs, names), artist_docs, hidden = await asyncio.gather(
         _user_doc(firestore, user_id),
         songs_and_names(),
-        firestore.query_documents("user_artists", filters=[("user_id", "==", user_id)]),
+        read_user_artists(firestore, user_id, cached=not shared),
         hidden_keys_or_none(feedback, user_id),
     )
     ctx = UserContextV2(user_id=user_id, hidden=set(hidden))

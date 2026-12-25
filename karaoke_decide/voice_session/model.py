@@ -206,17 +206,19 @@ def _octave_mixture(h: Hyp, song: SongDemand, octave: int | None) -> tuple[tuple
     return tuple((o, w / z) for o, w in raw)
 
 
-def _position_at(h: Hyp, song: SongDemand, answer: Position, o: int) -> float:
+def _positions_at(h: Hyp, song: SongDemand, o: int) -> dict[Position, float]:
+    """P(each position answer | h, octave o)."""
     d_high, d_low, _, _ = _demands(h, song, o)
     hi = _sigmoid((d_high - 1) / TEMP)
     lo = _sigmoid((d_low - 1) / TEMP)
-    raw = {
+    raw: dict[Position, float] = {
         "too_high": hi * (1 - lo),
         "too_low": lo * (1 - hi),
         "both_ends": hi * lo,
         "comfortable": (1 - hi) * (1 - lo),
     }
-    return (1 - EPS_POSITION) * raw[answer] / sum(raw.values()) + EPS_POSITION / len(_POSITIONS)
+    z = sum(raw.values())
+    return {a: (1 - EPS_POSITION) * raw[a] / z + EPS_POSITION / len(_POSITIONS) for a in _POSITIONS}
 
 
 def _difficulty_at(h: Hyp, song: SongDemand, answer: Difficulty, o: int) -> float:
@@ -229,7 +231,13 @@ def _difficulty_at(h: Hyp, song: SongDemand, answer: Difficulty, o: int) -> floa
 
 def likelihood_position(h: Hyp, song: SongDemand, answer: Position, octave: int | None) -> float:
     """P(position answer | h): at the sung octave if known, else Σ_o w(o | h, song)·P(answer | h, o)."""
-    return sum(w * _position_at(h, song, answer, o) for o, w in _octave_mixture(h, song, octave))
+    return sum(w * _positions_at(h, song, o)[answer] for o, w in _octave_mixture(h, song, octave))
+
+
+def likelihood_positions(h: Hyp, song: SongDemand, octave: int | None) -> tuple[float, ...]:
+    """``likelihood_position`` of every answer, in ``_POSITIONS`` order, for the work of one."""
+    at = [(w, _positions_at(h, song, o)) for o, w in _octave_mixture(h, song, octave)]
+    return tuple(sum(w * p[a] for w, p in at) for a in _POSITIONS)
 
 
 def likelihood_difficulty(h: Hyp, song: SongDemand, answer: Difficulty, octave: int | None) -> float:
