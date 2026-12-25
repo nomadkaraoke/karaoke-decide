@@ -36,6 +36,7 @@ import logging
 import math
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -49,14 +50,21 @@ from backend.models.voice_personal_pool import (
     PersonalPoolOut,
     VoiceCostsOut,
 )
+from backend.services.catalog_store import CatalogUnavailable
 from backend.services.firestore_service import FirestoreService
 from backend.services.recs_v2 import weights as w
-from backend.services.recs_v2.context import HiddenKeysProvider, UserContextV2, build_context
-from backend.services.song_feedback_service import USER_SONGS_COLLECTION
+from backend.services.recs_v2.context import (
+    HiddenKeysProvider,
+    UserContextV2,
+    build_context,
+    row_kn_keys,
+    row_song_map_key,
+)
+from backend.services.user_songs_cache import read_user_songs
+from backend.services.user_songs_snapshot import SNAPSHOTS
 from backend.services.voice_data_store import VoiceDataUnavailable, VoiceReader
 from karaoke_decide.catalog.reader import CatalogReader
 from karaoke_decide.core.models import User
-from karaoke_decide.song_search.text_normalize import song_key
 from karaoke_decide.voice_pool.queue import FETCH_COLLECTION, pool_id, queue_doc
 
 logger = logging.getLogger(__name__)
@@ -69,6 +77,7 @@ HISTORY_LISTENS = 1000
 HISTORY_SONGS = 200
 BUDGET_ALERT_FRACTION = 0.8
 _REQUEST_RETRIES = 3
+QUEUE_CHECK_CHUNK = 100  # candidates looked up in the fetch queue at a time (a big library has thousands)
 _DONE = frozenset({"analysed", "failed"})
 
 
@@ -121,6 +130,9 @@ class VoiceStoreProvider(Protocol):
 
 
 class CatalogReaderProvider(Protocol):
+    @property
+    def run(self) -> str | None: ...
+
     def require(self) -> CatalogReader: ...
 
 
@@ -176,10 +188,23 @@ def _paid(gen_user: dict[str, Any] | None) -> bool:
     return isinstance(txns, list) and any(isinstance(t, dict) and t.get("reason") in PAID_REASONS for t in txns)
 
 
-def eligibility_from(user: User, gen_user: dict[str, Any] | None, songs: Sequence[dict[str, Any]]) -> EligibilityOut:
+@dataclass(frozen=True)
+class ListeningHistory:
+    """What the pool reads from the user's ``user_songs`` rows. A heavy user's snapshot carries it."""
+
+    listens: int  # sum of playcounts
+    played: int  # rows played at least once
+    playcounts: dict[str, int]  # song_key -> playcount (max over rows)
+
+
+def play_totals(rows: Sequence[dict[str, Any]]) -> tuple[int, int]:
+    """``(listens, rows played at least once)``."""
+    plays = [p for p in (w.to_int(d.get("playcount")) for d in rows) if p is not None and p >= 1]
+    return sum(plays), len(plays)
+
+
+def eligibility_from(user: User, gen_user: dict[str, Any] | None, listens: int, played: int) -> EligibilityOut:
     """Admin, else paid (gen), else history; guests are never eligible (see module doc)."""
-    plays = [p for p in (w.to_int(d.get("playcount")) for d in songs) if p is not None and p >= 1]
-    listens, played = sum(plays), len(plays)
     reason: EligibilityReason
     if user.is_admin:
         reason = "admin"
@@ -215,24 +240,17 @@ def cap_usage(
     return used, None  # pragma: no cover  (left reaches 0 < cap)
 
 
-def _kn_id(song_id: object) -> int | None:
-    s = str(song_id or "")
-    return int(s) if s.isdigit() else None
-
-
-def song_playcounts(reader: CatalogReader, docs: Sequence[dict[str, Any]]) -> dict[str, int]:
-    """``{song_key: playcount}`` (max over rows), keyed as ``build_context`` keys known songs."""
-    kn_keys = reader.kn_song_keys([i for i in (_kn_id(d.get("song_id")) for d in docs) if i is not None])
+def listening_history(reader: CatalogReader, rows: list[dict[str, Any]]) -> ListeningHistory:
+    """The rows' totals and per-song playcounts, keyed as ``build_context`` keys known songs. Synchronous
+    SQLite and normalisation: run off the event loop."""
+    kn_keys = row_kn_keys(reader, rows)
     out: dict[str, int] = {}
-    for d in docs:
-        kn_id = _kn_id(d.get("song_id"))
-        key = kn_keys.get(kn_id) if kn_id is not None else None
-        if key is None and d.get("artist") and d.get("title"):
-            key = song_key(d["artist"], d["title"])
+    for d in rows:
         plays = w.to_int(d.get("playcount"))
+        key = row_song_map_key(d, kn_keys) if plays else None
         if key and plays:
             out[key] = max(out.get(key, 0), plays)
-    return out
+    return ListeningHistory(*play_totals(rows), out)
 
 
 def personal_candidates(
@@ -305,15 +323,26 @@ class VoicePoolService:
         matches = await self._fs.query_documents(GEN_USERS_COLLECTION, filters=[("email", "==", email)], limit=1)
         return matches[0] if matches else None
 
-    async def _user_songs(self, user_id: str) -> list[dict[str, Any]]:
-        return await self._fs.query_documents(USER_SONGS_COLLECTION, filters=[("user_id", "==", user_id)])
+    async def _snapshot_history(self, reader: CatalogReader, user_id: str) -> ListeningHistory | None:
+        view = await SNAPSHOTS.view(self._fs, reader, self._catalog.run, user_id)
+        return view.history if view is not None else None
 
-    async def _eligibility(self, user: User, songs: Sequence[dict[str, Any]]) -> EligibilityOut:
+    async def _eligibility(self, user: User, listens: int, played: int) -> EligibilityOut:
         gen_user = None if user.is_admin or user.is_guest else await self._gen_user(user.email)
-        return eligibility_from(user, gen_user, songs)
+        return eligibility_from(user, gen_user, listens, played)
 
     async def eligibility(self, user: User) -> EligibilityOut:
-        return await self._eligibility(user, await self._user_songs(user.id))
+        """The app asks on every visit to Me, so a heavy user's snapshot or the shared projected read
+        answers, never every whole row. Works while catalog.db is warming up."""
+        try:
+            reader = await asyncio.to_thread(self._catalog.require)
+        except CatalogUnavailable:
+            history = None
+        else:
+            history = await self._snapshot_history(reader, user.id)
+        if history is not None:
+            return await self._eligibility(user, history.listens, history.played)
+        return await self._eligibility(user, *play_totals(await read_user_songs(self._fs, user.id)))
 
     async def _batches(self, user_id: str) -> list[dict[str, Any]]:
         return await self._fs.query_documents(BATCHES_COLLECTION, filters=[("user_id", "==", user_id)])
@@ -369,18 +398,30 @@ class VoicePoolService:
 
         Raises ``NotEligibleError``, ``CapReachedError``, ``NothingToAddError``, ``BudgetPausedError``,
         ``CatalogUnavailable`` (503 warming_up)."""
-        songs = await self._user_songs(user.id)
-        elig = await self._eligibility(user, songs)
-        if not elig.eligible:
-            raise NotEligibleError()
         reader = await asyncio.to_thread(self._catalog.require)  # CatalogUnavailable -> 503 warming_up
-        playcounts = await asyncio.to_thread(song_playcounts, reader, songs)
+        history = await self._snapshot_history(reader, user.id)
+        if history is None:
+            rows = await read_user_songs(self._fs, user.id)
+            history = await asyncio.to_thread(listening_history, reader, rows)
+        if not (await self._eligibility(user, history.listens, history.played)).eligible:
+            raise NotEligibleError()
         for _ in range(_REQUEST_RETRIES):
             try:
-                return await self._request_once(user, reader, playcounts)
+                return await self._request_once(user, reader, history.playcounts)
             except _StaleError:
                 continue
         raise ConcurrentRequestError()
+
+    async def _not_queued(self, candidates: Sequence[tuple[str, str, str]], n: int) -> list[tuple[str, str, str]]:
+        """The first ``n`` candidates not in the fetch queue, looked up a chunk at a time."""
+        picks: list[tuple[str, str, str]] = []
+        for start in range(0, len(candidates), QUEUE_CHECK_CHUNK):
+            chunk = candidates[start : start + QUEUE_CHECK_CHUNK]
+            queued = await self._fs.get_many(FETCH_COLLECTION, [pool_id(k) for k, _, _ in chunk])
+            picks += [c for c in chunk if pool_id(c[0]) not in queued]
+            if len(picks) >= n:
+                break
+        return picks[:n]
 
     async def _request_once(
         self, user: User, reader: CatalogReader, playcounts: dict[str, int]
@@ -393,12 +434,10 @@ class VoicePoolService:
         if allowance <= 0:
             raise CapReachedError(next_allowed_at=next_at.isoformat() if next_at else None)
 
-        ctx = await build_context(self._fs, reader, self._feedback, user.id)
+        ctx = await build_context(self._fs, reader, self._feedback, user.id, catalog_run=self._catalog.run)
         voice = self._voice_reader()
         candidates = await asyncio.to_thread(personal_candidates, ctx, reader, voice, playcounts)
-        in_queue = await self._fs.get_many(FETCH_COLLECTION, [pool_id(k) for k, _, _ in candidates])
-        queued = {k for k, _, _ in candidates if pool_id(k) in in_queue}
-        picks = [c for c in candidates if c[0] not in queued][:allowance]
+        picks = await self._not_queued(candidates, allowance)
         if not picks:
             raise NothingToAddError()
 

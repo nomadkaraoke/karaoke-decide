@@ -725,7 +725,7 @@ class VoiceSessionService:
                 logger.warning("hidden_keys failed for %s; continuing with none hidden", user_id, exc_info=True)
                 hidden = set()
             return UserContextV2(user_id=user_id, hidden=hidden)
-        return await build_context(self._fs, reader, self._feedback, user_id)
+        return await build_context(self._fs, reader, self._feedback, user_id, catalog_run=self._catalog.run)
 
     # ------------------------------------------------------------ history
 

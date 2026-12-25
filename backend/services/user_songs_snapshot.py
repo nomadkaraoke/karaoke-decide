@@ -19,8 +19,11 @@ keep the current snapshot meanwhile. Too many dirty ids or an old derivation rew
 no row reads; ``stale`` or a ``MAX_AGE_S``-old snapshot re-reads every row. The first read of a heavy
 user with no snapshot builds it in the request.
 
-Users under ``HEAVY_ROWS`` have no meta doc and keep the normal read. Flows that need rows, not the
-summary (voice sessions and the voice pool), read rows directly as before.
+**Voice sessions and the voice pool** ask for an ``exact`` view: a session must see the songs it just
+labelled. A listed write is always in the view, so the one gap is a ``stale`` snapshot (a bulk write
+not yet rebuilt); an exact view is then None, and the caller reads the rows.
+
+Users under ``HEAVY_ROWS`` have no meta doc and keep the normal read.
 """
 
 from __future__ import annotations
@@ -75,6 +78,7 @@ class SongsView:
     known_songs: int
     source_counts: Counter[str]
     own_rows: Any  # get_made_service.OwnRows
+    history: Any  # voice_pool_service.ListeningHistory
 
 
 def derive_rows(reader: CatalogReader, rows: list[dict[str, Any]]) -> None:
@@ -102,6 +106,7 @@ def summarize(reader: CatalogReader, rows: list[dict[str, Any]]) -> SongsView:
     from backend.services.get_made_service import own_rows
     from backend.services.music_service_service import known_song_count
     from backend.services.recs_v2.context import _artist_names, _map_songs
+    from backend.services.voice_pool_service import listening_history
 
     return SongsView(
         row_count=len(rows),
@@ -110,6 +115,7 @@ def summarize(reader: CatalogReader, rows: list[dict[str, Any]]) -> SongsView:
         known_songs=known_song_count(rows),
         source_counts=Counter(str(d["source"]) for d in rows if d.get("source")),
         own_rows=own_rows(reader, rows),
+        history=listening_history(reader, rows),
     )
 
 
@@ -153,19 +159,24 @@ class UserSongsSnapshots:
         self._small_until: dict[str, float] = {}
         self._flights: SingleFlight[SongsView | None] = SingleFlight()
 
-    async def view(self, fs: Any, reader: CatalogReader, catalog_run: str | None, user_id: str) -> SongsView | None:
+    async def view(
+        self, fs: Any, reader: CatalogReader, catalog_run: str | None, user_id: str, *, exact: bool = False
+    ) -> SongsView | None:
         """The user's summary, or None when they aren't heavy (read rows the normal way).
 
-        A failure degrades to None as well: the normal read still answers, only slower."""
+        ``exact``: also None while the snapshot is ``stale``, so every write that finished before this call
+        is in what the caller gets. A failure degrades to None as well: the normal read still answers, only slower."""
         if not isinstance(fs, FirestoreService):  # the marker lives in FirestoreService
             return None
         try:
-            return await self._view(fs, reader, catalog_run or "", user_id)
+            return await self._view(fs, reader, catalog_run or "", user_id, exact=exact)
         except Exception:
             logger.warning("user_songs snapshot failed for %s; reading rows", user_id, exc_info=True)
             return None
 
-    async def _view(self, fs: FirestoreService, reader: CatalogReader, run: str, user_id: str) -> SongsView | None:
+    async def _view(
+        self, fs: FirestoreService, reader: CatalogReader, run: str, user_id: str, *, exact: bool = False
+    ) -> SongsView | None:
         if self._small_until.get(user_id, 0.0) > self._clock():
             return None
         meta = await fs.get_document(META, user_id)
@@ -176,8 +187,16 @@ class UserSongsSnapshots:
                     await self._forget(fs, user_id, meta)
                 self._remember_small(user_id)
                 return None
-            return await self._flights.run((user_id, "build"), lambda: self._first_build(fs, reader, run, user_id))
+            built = await self._flights.run((user_id, "build"), lambda: self._first_build(fs, reader, run, user_id))
+            if not exact or built is None:
+                return built
+            # The build may have read the rows before this caller's own write: apply what was written since.
+            meta = await fs.get_document(META, user_id)
+            if meta is None or not meta.get("snapshot_id"):
+                return None
         await self._maybe_schedule(fs, user_id, meta, run)
+        if exact and meta.get("stale"):
+            return None
         key = (str(meta["snapshot_id"]), int(meta.get("rev") or 0), str(meta.get("catalog_run") or ""))
         held = self._views.get(user_id)
         if held is not None and held[0] == key:
