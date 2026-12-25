@@ -23,7 +23,7 @@ from karaoke_decide.voice_session.model import (
     Posterior,
     SongDemand,
     comfort,
-    likelihood_position,
+    likelihood_positions,
     likely_octave,
 )
 from karaoke_decide.voice_session.weights import LIKE_BASE, SEP_WEIGHT
@@ -120,7 +120,7 @@ def know_weight(
 @lru_cache(maxsize=8192)
 def _answer_table(song: SongDemand) -> tuple[tuple[float, ...], ...]:
     """P(position answer | h) for each answer, over HYPOTHESES order (octave unknown, no pitch)."""
-    return tuple(tuple(likelihood_position(h, song, a, None) for h in HYPOTHESES) for a in _POSITIONS)
+    return tuple(zip(*(likelihood_positions(h, song, None) for h in HYPOTHESES), strict=True))
 
 
 def _stretch_at(h: Hyp, song: SongDemand) -> float:

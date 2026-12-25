@@ -264,7 +264,7 @@ FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 GOOGLE_CLOUD_PROJECT=bench-heavy PYTHONPA
   python scripts/bench_heavy_user.py --rows 50000 --catalog-dir .local-stack/catalog --index-dir .local-stack/song-index
 ```
 
-`scripts/bench_voice_heavy_user.py` (same arguments) plays a voice session as that user and times each call, with the whole-collection reads it made. With the snapshot a warm `next` takes about 1 s and the result 1.4 s (before: 8.8 s and 18 s, same Mac). While the snapshot is `stale` (a big import not yet rebuilt) they still cost the old times.
+`scripts/bench_voice_heavy_user.py` (same arguments, plus `--artists` and `--pool`) plays a voice session as that user and prints each call's time, its slowest stages and the whole-collection reads it made. With 55,781 rows, 5,400 artists and an 820-song pool, `next` after an attempt takes about 0.45 s and the result 0.85 s (v0.39.0: 1.1-1.3 s and 2.0 s; before the snapshot 9 s and 18 s; same Mac). Cloud Run is 4-5 times slower. While the snapshot is `stale` (a big import not yet rebuilt) every row is read each time.
 
 `backend/tests/test_voice_pool_budget_concurrency.py` runs a crowd of personal-pool requests; its last test needs `FIRESTORE_EMULATOR_HOST`.
 

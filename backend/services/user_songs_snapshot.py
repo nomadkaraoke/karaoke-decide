@@ -40,7 +40,7 @@ import time
 import uuid
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from backend.services.firestore_service import (
@@ -63,6 +63,7 @@ DERIVE_MAX_AGE_S = 86400.0  # availability.db is rebuilt daily: has_karaoke goes
 REFRESH_LEASE_S = 600.0
 SMALL_TTL_S = 60.0  # how long this instance remembers a user is under HEAVY_ROWS
 MAX_SMALL_REMEMBERED = 10_000
+MAX_HELD_SHARD_BYTES = 16_000_000  # compressed shards kept per instance (1.8 MB for 55k rows)
 MAX_VIEW_ROWS = 120_000  # summaries kept per instance, by the rows behind them
 
 # Row fields derived from the catalog and normalisation: the slow part of reading a row.
@@ -73,15 +74,19 @@ Scheduler = Callable[[str], Awaitable[None] | None]
 
 @dataclass
 class SongsView:
-    """What the launch endpoints need from a heavy user's rows. Shared between requests: read-only."""
+    """What the launch endpoints need from a heavy user's rows. Shared between requests: read-only.
+
+    ``songs_only``: just the first part, which is all ``build_context`` reads. A voice session makes a new view
+    after every song, and the rest takes longer to compute than what it needs."""
 
     row_count: int
     song_map: Any  # recs_v2.context._SongMap
     names: dict[str, str]
-    known_songs: int
-    source_counts: Counter[str]
-    own_rows: Any  # get_made_service.OwnRows
-    history: Any  # voice_pool_service.ListeningHistory
+    songs_only: bool = False
+    known_songs: int = 0
+    source_counts: Counter[str] = field(default_factory=Counter)
+    own_rows: Any = None  # get_made_service.OwnRows
+    history: Any = None  # voice_pool_service.ListeningHistory
 
 
 def derive_rows(reader: CatalogReader, rows: list[dict[str, Any]]) -> None:
@@ -102,6 +107,13 @@ def derive_rows(reader: CatalogReader, rows: list[dict[str, Any]]) -> None:
             d["_a"] = artist_key(artist)
             if title:
                 d["_n"] = song_key(artist, title)
+
+
+def summarize_songs(reader: CatalogReader, rows: list[dict[str, Any]]) -> SongsView:
+    """The ``songs_only`` view. Synchronous: run off the event loop."""
+    from backend.services.recs_v2.context import _artist_names, _map_songs
+
+    return SongsView(len(rows), _map_songs(reader, rows), _artist_names(rows), songs_only=True)
 
 
 def summarize(reader: CatalogReader, rows: list[dict[str, Any]]) -> SongsView:
@@ -159,26 +171,42 @@ class UserSongsSnapshots:
         self._clock = clock
         self._schedule = schedule
         self._views: OrderedDict[str, tuple[tuple[str, int, str], SongsView]] = OrderedDict()
+        self._shards: OrderedDict[str, tuple[str, list[bytes]]] = OrderedDict()  # user -> (snapshot id, shards)
         self._small_until: dict[str, float] = {}
         self._flights: SingleFlight[SongsView | None] = SingleFlight()
 
     async def view(
-        self, fs: Any, reader: CatalogReader, catalog_run: str | None, user_id: str, *, exact: bool = False
+        self,
+        fs: Any,
+        reader: CatalogReader,
+        catalog_run: str | None,
+        user_id: str,
+        *,
+        exact: bool = False,
+        songs_only: bool = False,
     ) -> SongsView | None:
         """The user's summary, or None when they aren't heavy (read rows the normal way).
 
         ``exact``: also None while the snapshot is ``stale`` or has an unreported write (see the module doc),
-        so the caller gets every write reported before this call, and every one made on this instance. A failure degrades to None as well: the normal read still answers, only slower."""
+        so the caller gets every write reported before this call, and every one made on this instance.
+        ``songs_only``: the caller needs no more than that part of the view. A failure degrades to None as well: the normal read still answers, only slower."""
         if not isinstance(fs, FirestoreService):  # the marker lives in FirestoreService
             return None
         try:
-            return await self._view(fs, reader, catalog_run or "", user_id, exact=exact)
+            return await self._view(fs, reader, catalog_run or "", user_id, exact=exact, songs_only=songs_only)
         except Exception:
             logger.warning("user_songs snapshot failed for %s; reading rows", user_id, exc_info=True)
             return None
 
     async def _view(
-        self, fs: FirestoreService, reader: CatalogReader, run: str, user_id: str, *, exact: bool = False
+        self,
+        fs: FirestoreService,
+        reader: CatalogReader,
+        run: str,
+        user_id: str,
+        *,
+        exact: bool = False,
+        songs_only: bool = False,
     ) -> SongsView | None:
         if self._small_until.get(user_id, 0.0) > self._clock():
             return None
@@ -205,10 +233,13 @@ class UserSongsSnapshots:
             return None
         key = (str(meta["snapshot_id"]), int(meta.get("rev") or 0), str(meta.get("catalog_run") or ""))
         held = self._views.get(user_id)
-        if held is not None and held[0] == key:
+        if held is not None and held[0] == key and (songs_only or not held[1].songs_only):
             self._views.move_to_end(user_id)
             return held[1]
-        return await self._flights.run((user_id, key), lambda: self._load(fs, reader, user_id, meta, key))
+        make = summarize_songs if songs_only else summarize
+        return await self._flights.run(
+            (user_id, key, songs_only), lambda: self._load(fs, reader, user_id, meta, key, make)
+        )
 
     def _remember_small(self, user_id: str) -> None:
         if len(self._small_until) >= MAX_SMALL_REMEMBERED:
@@ -222,10 +253,13 @@ class UserSongsSnapshots:
         user_id: str,
         meta: dict[str, Any],
         key: tuple[str, int, str],
+        make: Callable[[CatalogReader, list[dict[str, Any]]], SongsView],
     ) -> SongsView:
         rows = await self._current_rows(fs, reader, user_id, meta)
-        view = await asyncio.to_thread(summarize, reader, rows)
-        self._hold(user_id, key, view)
+        view = await asyncio.to_thread(make, reader, rows)
+        held = self._views.get(user_id)
+        if held is None or held[0] != key or held[1].songs_only:  # a full view made meanwhile serves everyone
+            self._hold(user_id, key, view)
         return view
 
     async def _current_rows(
@@ -245,11 +279,23 @@ class UserSongsSnapshots:
 
     async def _read_shards(self, fs: FirestoreService, user_id: str, meta: dict[str, Any]) -> list[dict[str, Any]]:
         snapshot_id, n = str(meta["snapshot_id"]), int(meta.get("shards") or 0)
+        held = self._shards.get(user_id)
+        if held is not None and held[0] == snapshot_id:  # a snapshot's shards never change
+            self._shards.move_to_end(user_id)
+            return await asyncio.to_thread(decode_shards, held[1])
         ids = [_shard_id(user_id, snapshot_id, i) for i in range(n)]
         docs = await fs.get_many(SHARDS, ids)
         if len(docs) != n:
             raise ShardsGone(f"{user_id}: {len(docs)} of {n} shards of {snapshot_id}")
-        return await asyncio.to_thread(decode_shards, [docs[i]["data"] for i in ids])
+        shards = [docs[i]["data"] for i in ids]
+        self._hold_shards(user_id, snapshot_id, shards)
+        return await asyncio.to_thread(decode_shards, shards)
+
+    def _hold_shards(self, user_id: str, snapshot_id: str, shards: list[bytes]) -> None:
+        self._shards[user_id] = (snapshot_id, shards)
+        self._shards.move_to_end(user_id)
+        while len(self._shards) > 1 and sum(len(b) for _, s in self._shards.values() for b in s) > MAX_HELD_SHARD_BYTES:
+            self._shards.popitem(last=False)
 
     def _hold(self, user_id: str, key: tuple[str, int, str], view: SongsView) -> None:
         self._views[user_id] = (key, view)
@@ -391,6 +437,7 @@ class UserSongsSnapshots:
         await fs.delete_document(META, user_id)
         await self._delete_shards(fs, user_id, meta)
         self._views.pop(user_id, None)
+        self._shards.pop(user_id, None)
 
 
 SNAPSHOTS = UserSongsSnapshots()
