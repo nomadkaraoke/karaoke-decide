@@ -2189,7 +2189,7 @@ At least one of `user_id` or `email` must be provided.
 
 Phase 3d. A guided singing session that finds the singer's voice type and key-fit from a few songs. All `/api/voice/*` endpoints need a signed-in user.
 
-**Gate:** session endpoints (`/api/voice/sessions*`, `POST /api/voice/recordings`) return `403 voice_session_disabled` unless `VOICE_SESSION_OPEN` is on or the user is an admin. `503 warming_up` (voice.db or the catalog not loaded yet) can come from any of them. Request bodies reject unknown keys (`422`); there is no audio or raw pitch frame in any session body.
+**Gate:** session endpoints (`/api/voice/sessions*`, `POST /api/voice/recordings`) return `403 voice_session_disabled` unless `VOICE_SESSION_OPEN` is on (production, since v0.40.0) or the user is an admin. `503 warming_up` (voice.db or the catalog not loaded yet) can come from any of them. Request bodies reject unknown keys (`422`); there is no audio or raw pitch frame in any session body.
 
 ### GET /api/voice/flags
 
@@ -2337,7 +2337,7 @@ The app queues recordings and uploads them in the background. For each queued up
 
 ### Personal pool ("analyse my music")
 
-Behind the session gate (`403 voice_session_disabled` while `VOICE_SESSION_OPEN` is off, unless admin). An eligible user asks for up to 20 of their best-known songs (by taste weight, then playcount) to be fetched and analysed; personal songs are downloaded only once no shared-pool song is waiting, so they typically land overnight. Analysed songs join the shared pool for everyone; the pool rows carry `source = personal`, never the user.
+Behind the session gate (`403 voice_session_disabled` while `VOICE_SESSION_OPEN` is off, unless admin; on in production since v0.40.0). An eligible user asks for up to 20 of their best-known songs (by taste weight, then playcount) to be fetched and analysed; personal songs are downloaded only once no shared-pool song is waiting, so they typically land overnight. Analysed songs join the shared pool for everyone; the pool rows carry `source = personal`, never the user.
 
 - **Eligible** (`reason`): `admin`; `paid` (the gen account has `total_spent > 0` or a purchase credit transaction: `stripe_purchase`, `iap_purchase` or legacy `purchase`); `history` (≥ 1,000 listens summed over `user_songs.playcount`, or ≥ 200 songs played at least once); otherwise `not_eligible`. Guests are never eligible.
 - **Picks**: known songs with a community karaoke version, not hidden or marked "would not sing", not already in voice.db and not already in the fetch queue (any source, any status).
