@@ -71,6 +71,7 @@ class NoVoice:
 
 class Catalog:
     run = "r1"
+    reader: Any = object()
 
     def require(self) -> Any:
         return object()

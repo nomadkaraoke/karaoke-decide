@@ -70,6 +70,10 @@ async def main() -> int:
     class Store:
         run = "bench"
 
+        @property
+        def reader(self) -> CatalogReader:
+            return reader
+
         def require(self) -> CatalogReader:
             return reader
 

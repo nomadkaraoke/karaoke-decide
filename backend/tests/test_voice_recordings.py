@@ -77,6 +77,11 @@ def bucket() -> FakeBucket:
 MakeClient = Callable[..., TestClient]
 
 
+@pytest.fixture(autouse=True)
+def _no_undo_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(vrs, "UNDO_BACKOFF_S", 0)
+
+
 @pytest.fixture
 def make_client(fs: RouteFirestore, bucket: FakeBucket) -> Iterator[MakeClient]:
     def make(*, user_id: str = USER, admin: bool = True, open_: bool = False, guest: bool = False) -> TestClient:
@@ -489,7 +494,8 @@ async def test_race_undo_failure_still_409_and_logs_warning(
             file=io.BytesIO(AUDIO),
         )
     assert exc.value.status_code == 409 and exc.value.detail == "recordings_deleted"
-    assert any(r.levelname == "WARNING" and "undo" in r.getMessage() for r in caplog.records)
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1 and f"voice-recordings/{USER}/s1/1.m4a" in errors[0]  # what a human must delete
 
 
 def test_race_undo_failure_maps_to_409_not_500(
@@ -752,3 +758,48 @@ async def test_upload_racing_account_deletion_leaves_nothing(bucket: FakeBucket)
         )
     assert bucket.objects == {}
     assert rfs.cols["voice_recordings"] == {} and rfs.cols["voice_attempts"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failures", "left"), [(1, False), (99, True)])
+async def test_the_undo_retries_the_delete_and_pages_only_when_it_finally_fails(
+    bucket: FakeBucket, caplog: pytest.LogCaptureFixture, failures: int, left: bool
+) -> None:
+    """After an account deletion nothing sweeps the user's prefix again, so a blip must not strand the audio."""
+
+    class ErasableFirestore(RacingFirestore, FakeFirestore):  # type: ignore[misc]
+        pass
+
+    rfs = ErasableFirestore()
+    _seed(rfs)
+    svc = VoiceRecordingService(rfs, bucket)  # type: ignore[arg-type]
+    tries = 0
+    real = svc._delete_blob
+
+    async def erase_then_break() -> None:
+        await erase_voice_data(rfs, bucket, USER)  # type: ignore[arg-type]
+        bucket.objects[f"voice-recordings/{USER}/s1/1.m4a"] = AUDIO  # stored just after the erasure listed objects
+
+        def flaky(name: str) -> None:
+            nonlocal tries
+            tries += 1
+            if tries <= failures:
+                raise RuntimeError("transient")
+            real(name)
+
+        svc._delete_blob = flaky  # type: ignore[method-assign]
+
+    rfs.hook = erase_then_break
+    with pytest.raises(vrs.RecordingsDeletedError):
+        await svc.upload(
+            USER,
+            session_id="s1",
+            attempt_n=1,
+            duration_s=1.0,
+            device=None,
+            content_type="audio/mp4",
+            file=io.BytesIO(AUDIO),
+        )
+    assert bool(bucket.objects) is left
+    assert rfs.cols["voice_recordings"] == {}  # the account is gone: its doc goes either way
+    assert [r.levelname for r in caplog.records if r.levelname == "ERROR"] == (["ERROR"] if left else [])

@@ -55,7 +55,6 @@ from backend.models.voice_personal_pool import (
     PersonalPoolOut,
     VoiceCostsOut,
 )
-from backend.services.catalog_store import CatalogUnavailable
 from backend.services.firestore_service import FirestoreService, is_contention
 from backend.services.recs_v2 import weights as w
 from backend.services.recs_v2.context import (
@@ -147,6 +146,9 @@ class VoiceStoreProvider(Protocol):
 class CatalogReaderProvider(Protocol):
     @property
     def run(self) -> str | None: ...
+
+    @property
+    def reader(self) -> CatalogReader | None: ...
 
     def require(self) -> CatalogReader: ...
 
@@ -366,13 +368,9 @@ class VoicePoolService:
 
     async def eligibility(self, user: User) -> EligibilityOut:
         """The app asks on every visit to Me, so a heavy user's snapshot or the shared projected read
-        answers, never every whole row. Works while catalog.db is warming up."""
-        try:
-            reader = await asyncio.to_thread(self._catalog.require)
-        except CatalogUnavailable:
-            history = None
-        else:
-            history = await self._snapshot_history(reader, user.id)
+        answers, never every whole row. Never waits for catalog.db (``require`` can load it in the request)."""
+        reader = self._catalog.reader
+        history = await self._snapshot_history(reader, user.id) if reader is not None else None
         if history is not None:
             return await self._eligibility(user, history.listens, history.played)
         return await self._eligibility(user, *play_totals(await read_user_songs(self._fs, user.id)))
@@ -438,13 +436,13 @@ class VoicePoolService:
 
         Raises ``NotEligibleError``, ``CapReachedError``, ``NothingToAddError``, ``BudgetPausedError``,
         ``PoolBusyError``, ``CatalogUnavailable`` (503 warming_up)."""
+        if not (await self.eligibility(user)).eligible:
+            raise NotEligibleError()
         reader = await asyncio.to_thread(self._catalog.require)  # CatalogUnavailable -> 503 warming_up
         history = await self._snapshot_history(reader, user.id)
         if history is None:
             rows = await read_user_songs(self._fs, user.id)
             history = await asyncio.to_thread(listening_history, reader, rows)
-        if not (await self._eligibility(user, history.listens, history.played)).eligible:
-            raise NotEligibleError()
         for _ in range(_REQUEST_RETRIES):
             try:
                 return await self._request_once(user, reader, history.playcounts)

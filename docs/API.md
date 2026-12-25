@@ -2266,7 +2266,7 @@ Works in any session state (no attempts yet: the prior, `partial: true`). On an 
  "suited": [], "loved": [{"song_key": "artist|title", "artist": "Artist", "title": "Title"}]}
 ```
 
-`evidence_attempts` (since v0.39.0) is how many songs the voice type rests on: known better than "barely" or with usable pitch, and not excluded. With none, and no earlier voice profile, `voice_type` is `"unknown"` (and `between` is `null`): nothing says which type, and `low`..`comfort_high` are only the model's starting average, not worth showing. `confidence_label` is never above `low` before 3 such songs.
+`evidence_attempts` (since v0.39.0) is how many songs the voice type rests on: known better than "barely" or with usable pitch, and not excluded. With none, and no earlier profile that picked a type or measured a range (a self-reported register doesn't), `voice_type` is `"unknown"` (and `between` is `null`): nothing says which type, and `low`..`comfort_high` are only the model's starting average, not worth showing. `confidence_label` is never above `low` before 3 such songs.
 
 `falsetto_high` (since v0.33.0; `null` without one) is the highest note labelled falsetto (`note_labels`, rounded) on an attempt that counts: excluded attempts' labels don't. Falsetto notes are kept out of the chest range: `low`/`high` and the comfort come from the chest-only `pitch` the app sends with `pitch_all`. For an attempt with labels but no `pitch_all` (an older app), only `held_high` is capped below the lowest falsetto label; its percentiles are kept, so the tessitura evidence can still include falsetto notes there.
 

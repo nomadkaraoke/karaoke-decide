@@ -20,8 +20,11 @@ no row reads; ``stale`` or a ``MAX_AGE_S``-old snapshot re-reads every row. The 
 user with no snapshot builds it in the request.
 
 **Voice sessions and the voice pool** ask for an ``exact`` view: a session must see the songs it just
-labelled. A listed write is always in the view, so the one gap is a ``stale`` snapshot (a bulk write
-not yet rebuilt); an exact view is then None, and the caller reads the rows.
+labelled. A listed write is always in the view, so an exact view is None, and the caller reads the
+rows, while the snapshot is ``stale`` (a bulk write not yet rebuilt) or this instance has a write it
+couldn't report. What is left: if reporting a write failed (after retries), *another* instance can miss
+that row until the writer's next read or write for the user reports it, or for up to ``MAX_AGE_S`` if the
+writer stops first.
 
 Users under ``HEAVY_ROWS`` have no meta doc and keep the normal read.
 """
@@ -164,8 +167,8 @@ class UserSongsSnapshots:
     ) -> SongsView | None:
         """The user's summary, or None when they aren't heavy (read rows the normal way).
 
-        ``exact``: also None while the snapshot is ``stale``, so every write that finished before this call
-        is in what the caller gets. A failure degrades to None as well: the normal read still answers, only slower."""
+        ``exact``: also None while the snapshot is ``stale`` or has an unreported write (see the module doc),
+        so the caller gets every write reported before this call, and every one made on this instance. A failure degrades to None as well: the normal read still answers, only slower."""
         if not isinstance(fs, FirestoreService):  # the marker lives in FirestoreService
             return None
         try:
@@ -178,6 +181,9 @@ class UserSongsSnapshots:
         self, fs: FirestoreService, reader: CatalogReader, run: str, user_id: str, *, exact: bool = False
     ) -> SongsView | None:
         if self._small_until.get(user_id, 0.0) > self._clock():
+            return None
+        settled = await fs.snapshot_marker_settled(user_id)
+        if exact and not settled:
             return None
         meta = await fs.get_document(META, user_id)
         if meta is None or not meta.get("snapshot_id"):

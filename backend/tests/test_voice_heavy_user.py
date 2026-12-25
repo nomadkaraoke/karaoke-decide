@@ -16,9 +16,11 @@ import pytest
 
 from backend.config import BackendSettings
 from backend.models.voice_session import AttemptIn, SessionSetup
+from backend.services import firestore_service as fss
 from backend.services import voice_pool_service as vps
 from backend.services.catalog_store import CatalogUnavailable
 from backend.services.firestore_service import USER_SONGS_SNAPSHOT_META as META
+from backend.services.firestore_service import FirestoreService
 from backend.services.recs_v2 import context as ctx_mod
 from backend.services.recs_v2 import weights as w
 from backend.services.recs_v2.context import row_song_key
@@ -68,6 +70,10 @@ class Store:
             reader = Reader()
             reader.community_songs = lambda keys: {}
         self._reader = reader
+
+    @property
+    def reader(self) -> Any:
+        return self._reader
 
     def require(self) -> Any:
         return self._reader
@@ -237,6 +243,39 @@ async def test_the_result_of_an_unsaved_profile_uses_the_snapshot(fs: VoiceFs, s
     assert calls == 0 and fs.full_reads == 1
 
 
+async def test_a_write_the_snapshot_never_heard_of_is_still_seen(
+    fs: VoiceFs, scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row committed but reporting it to the snapshot failed: an exact read must not trust the snapshot."""
+    monkeypatch.setattr(fss, "_unmarked", {})
+    monkeypatch.setattr(fss, "MARKER_BACKOFF_S", 0)
+    feedback, reader = SongFeedbackService(fs, lambda _key: None), Reader()
+
+    async def context() -> Any:
+        return await ctx_mod.build_context(fs, reader, feedback, USER, catalog_run="r1")
+
+    await context()
+    down = True
+
+    async def update_meta(user_id: str, data: dict[str, Any]) -> None:
+        if down:
+            raise RuntimeError("unavailable")
+        fs._c(META)[user_id].update({"rev": 99, "stale": data["stale"], "dirty_ids": []})
+
+    monkeypatch.setattr(fs, "_update_snapshot_meta", update_meta)
+    monkeypatch.setattr(
+        fs, "_mark_user_songs_snapshot", lambda ids: FirestoreService._mark_user_songs_snapshot(fs, ids)
+    )
+    await fs.set_document("user_songs", f"{USER}:lost", row(90001, session_would_sing="no"))
+    assert fs.docs[META][USER]["stale"] is False  # the snapshot looks current...
+    assert len((await context()).session_no) == 1  # ...but isn't trusted
+
+    down = False
+    assert len((await context()).session_no) == 1
+    assert fs.docs[META][USER]["stale"] is True and scheduled == [USER]  # now every instance knows
+    assert fss._unmarked == {}
+
+
 # ------------------------------------------------------------------ the personal pool
 
 
@@ -287,17 +326,36 @@ async def test_a_small_users_pool_status_reads_only_the_fields_it_needs(voice_st
     assert selects == [USER_SONGS_FIELDS]
 
 
-async def test_pool_status_answers_while_the_catalog_warms_up(voice_store: VoiceDataStore) -> None:
-    class Cold:
-        run = None
+class Cold:
+    """catalog.db isn't loaded; ``require`` may load it inside the request, which takes many seconds."""
 
-        def require(self) -> Any:
-            raise CatalogUnavailable("warming_up")
+    run = None
+    reader = None
+    required = 0
 
-    fs = VoiceFs()
+    def require(self) -> Any:
+        self.required += 1
+        raise CatalogUnavailable("warming_up")
+
+
+async def test_pool_status_never_waits_for_the_catalog(voice_store: VoiceDataStore) -> None:
+    fs, cold = VoiceFs(), Cold()
     seed(fs, 3)
     USER_SONGS._entries.clear()
-    assert (await _pool(fs, voice_store, Cold()).status(User(id=USER, email=EMAIL))).listens == 6
+    assert (await _pool(fs, voice_store, cold).status(User(id=USER, email=EMAIL))).listens == 6
+    assert cold.required == 0
+
+
+async def test_a_user_who_is_not_eligible_hears_so_even_while_the_catalog_warms_up(voice_store: VoiceDataStore) -> None:
+    fs, cold = VoiceFs(), Cold()
+    seed(fs, 3)
+    USER_SONGS._entries.clear()
+    pool = _pool(fs, voice_store, cold)
+    with pytest.raises(vps.NotEligibleError):
+        await pool.request(User(id=USER, email=EMAIL))
+    assert cold.required == 0
+    with pytest.raises(CatalogUnavailable):
+        await pool.request(User(id=USER, email=EMAIL, is_admin=True))
 
 
 async def test_the_queue_is_checked_in_chunks_until_enough_songs_are_found(
