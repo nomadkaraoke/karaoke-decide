@@ -42,6 +42,14 @@ def _notify_write(collection: str, doc_ids: Sequence[str]) -> None:
         listener(collection, doc_ids)
 
 
+def is_contention(exc: BaseException) -> bool:
+    """Whether a transaction failed because others kept changing what it read: ``Aborted`` from a read, or the
+    client library's ``ValueError`` once its own commit retries ran out."""
+    if isinstance(exc, ValueError):
+        return isinstance(exc.__cause__, api_exceptions.Aborted) or str(exc).startswith("Failed to commit transaction")
+    return isinstance(exc, api_exceptions.Aborted)
+
+
 class TransactionView:
     """Document reads and writes inside one Firestore transaction.
 

@@ -43,6 +43,8 @@ class PersonalPoolOut(BaseModel):
     next_allowed_at: datetime | None  # set only while the cap is used up (never for admins)
     cap: int
     used: int  # songs requested in the rolling window
+    budget_paused: bool = False  # this month's shared budget is used up: a request would be refused
+    budget_resets_at: datetime | None = None  # while paused: when requests open again (the next month, UTC)
     batches: list[PersonalBatchOut]  # newest first
 
 

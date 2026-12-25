@@ -402,7 +402,9 @@ def test_budget_guard_pauses(client: TestClient, fs: RouteFirestore, caplog: pyt
         "alerted_80": True,
     }  # fmt: skip  (0.02 left: not one song fits)
     r = client.post(URL)
-    assert r.status_code == 503 and r.json() == {"detail": {"reason": "budget_paused"}}
+    assert r.status_code == 503
+    assert r.json() == {"detail": {"reason": "budget_paused", "resets_at": vps._month_end(vps._now()).isoformat()}}
+    assert client.get(URL).json()["budget_paused"] is True
     assert fs.col(BUDGET)[_month()]["est_cost_usd"] == 19.98 and not fs.cols.get(BATCHES)
     assert not fs.cols.get(FETCH_COLLECTION)
     assert any(r.levelno == logging.WARNING and "budget" in r.getMessage() for r in caplog.records)

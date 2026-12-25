@@ -15,7 +15,10 @@ docs, voice.db and BigQuery rows carry ``source = 'personal'`` and a batch id, n
   alerted_80_budget, updated_at}``, the month's estimated personal spend. One transaction reads it, trims the
   not-yet-queued picks to what ``voice_monthly_budget_usd`` can still take (none fit and nothing free: 503
   ``budget_paused``, a WARNING) and writes the batch, the queue docs and the new total, so concurrent requests
-  can't both slip past the budget. The first request each month that takes the total to
+  can't both slip past the budget. That one doc is every request's, so a crowd contends for it: a commit
+  Firestore gives up on is retried with backoff, then refused (503 ``busy``, nothing queued). What counts is the
+  estimate at request time; songs that fail later are not refunded (they may have used the GPU). The status says
+  ``budget_paused`` and ``budget_resets_at`` (the next month, UTC), as the refusal's ``resets_at`` does. The first request each month that takes the total to
   ``BUDGET_ALERT_FRACTION`` of the budget logs ONE ERROR (``alerted_80``); ``alerted_80_budget`` is the budget it
   fired for, so raising the budget re-arms it.
 
@@ -34,11 +37,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
 import uuid
-from collections.abc import Sequence
+import weakref
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from backend.config import BackendSettings
 from backend.models.voice_personal_pool import (
@@ -51,7 +56,7 @@ from backend.models.voice_personal_pool import (
     VoiceCostsOut,
 )
 from backend.services.catalog_store import CatalogUnavailable
-from backend.services.firestore_service import FirestoreService
+from backend.services.firestore_service import FirestoreService, is_contention
 from backend.services.recs_v2 import weights as w
 from backend.services.recs_v2.context import (
     HiddenKeysProvider,
@@ -69,6 +74,8 @@ from karaoke_decide.voice_pool.queue import FETCH_COLLECTION, pool_id, queue_doc
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 BATCHES_COLLECTION = "voice_personal_batches"
 BUDGET_COLLECTION = "voice_personal_budget"  # voice_personal_budget/{YYYY-MM}: the month's estimated spend
 LAST_BATCH_COLLECTION = "voice_personal_users"  # voice_personal_users/{user_id}: the user's last batch
@@ -78,6 +85,8 @@ HISTORY_SONGS = 200
 BUDGET_ALERT_FRACTION = 0.8
 _REQUEST_RETRIES = 3
 QUEUE_CHECK_CHUNK = 100  # candidates looked up in the fetch queue at a time (a big library has thousands)
+COMMIT_RETRIES = 6  # commits given up as contended by Firestore's client (each already tried 5 times)
+COMMIT_BACKOFF_S = 0.25  # doubles each retry, with jitter
 _DONE = frozenset({"analysed", "failed"})
 
 
@@ -110,8 +119,8 @@ class NothingToAddError(PersonalPoolError):
 class BudgetPausedError(PersonalPoolError):
     status_code, reason = 503, "budget_paused"
 
-    def __init__(self, spent: float) -> None:
-        super().__init__()
+    def __init__(self, spent: float, resets_at: datetime) -> None:
+        super().__init__(resets_at=resets_at.isoformat())
         self.spent = spent  # the month's estimate before the refused batch (for the WARNING)
 
 
@@ -119,6 +128,12 @@ class ConcurrentRequestError(PersonalPoolError):
     """Another request of the same user kept winning the race (``_REQUEST_RETRIES`` times)."""
 
     status_code, reason = 409, "concurrent_request"
+
+
+class PoolBusyError(PersonalPoolError):
+    """So many users asked at once that the budget write kept losing the race. Nothing was queued: ask again."""
+
+    status_code, reason = 503, "busy"
 
 
 class _StaleError(Exception):
@@ -146,6 +161,24 @@ def month_key(now: datetime) -> str:
 def _next_month(month: str) -> str:
     year, mon = (int(p) for p in month.split("-"))
     return f"{year + mon // 12:04d}-{mon % 12 + 1:02d}"
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _month_end(now: datetime) -> datetime:
+    """When the next month's budget starts (UTC)."""
+    year, mon = (int(p) for p in _next_month(month_key(now)).split("-"))
+    return datetime(year, mon, 1, tzinfo=UTC)
+
+
+_commit_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _commit_lock() -> asyncio.Lock:
+    """One batch commit at a time per instance, so only other instances contend for the budget doc."""
+    return _commit_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
 
 
 def _as_utc(value: Any) -> datetime | None:
@@ -352,8 +385,13 @@ class VoicePoolService:
     async def status(self, user: User) -> PersonalPoolOut:
         """``GET /api/voice/personal-pool``: eligibility, the cap, and each batch's progress (newest first)."""
         s = self._settings
-        elig, batches = await asyncio.gather(self.eligibility(user), self._batches(user.id))
-        used, next_at = cap_usage(batches, datetime.now(UTC), s.voice_personal_cap, s.voice_personal_window_days)
+        now = _now()
+        elig, batches, month = await asyncio.gather(
+            self.eligibility(user), self._batches(user.id), self._fs.get_document(BUDGET_COLLECTION, month_key(now))
+        )
+        spent = float((month or {}).get("est_cost_usd") or 0.0)
+        paused = songs_that_fit(spent, s.voice_monthly_budget_usd, s.voice_est_cost_per_song_usd) == 0
+        used, next_at = cap_usage(batches, now, s.voice_personal_cap, s.voice_personal_window_days)
         batches.sort(key=lambda b: _as_utc(b.get("requested_at")) or datetime.min.replace(tzinfo=UTC), reverse=True)
         keys = list(dict.fromkeys(k for b in batches for k in b.get("song_keys") or []))
         docs = await self._fs.get_many(FETCH_COLLECTION, [pool_id(k) for k in keys])
@@ -388,6 +426,8 @@ class VoicePoolService:
             next_allowed_at=None if user.is_admin else next_at,
             cap=s.voice_personal_cap,
             used=used,
+            budget_paused=paused,
+            budget_resets_at=_month_end(now) if paused else None,
             batches=out,
         )
 
@@ -397,7 +437,7 @@ class VoicePoolService:
         """``POST /api/voice/personal-pool``: queue the user's next batch (see module doc).
 
         Raises ``NotEligibleError``, ``CapReachedError``, ``NothingToAddError``, ``BudgetPausedError``,
-        ``CatalogUnavailable`` (503 warming_up)."""
+        ``PoolBusyError``, ``CatalogUnavailable`` (503 warming_up)."""
         reader = await asyncio.to_thread(self._catalog.require)  # CatalogUnavailable -> 503 warming_up
         history = await self._snapshot_history(reader, user.id)
         if history is None:
@@ -423,11 +463,25 @@ class VoicePoolService:
                 break
         return picks[:n]
 
+    async def _commit(self, create: Callable[[Any], Awaitable[_T]]) -> _T:
+        """Run the transaction, again after a pause while other users' requests keep winning the budget doc."""
+        for attempt in range(COMMIT_RETRIES):
+            try:
+                async with _commit_lock():
+                    return await self._fs.run_transaction(create)
+            except Exception as e:
+                if not is_contention(e):
+                    raise
+            if attempt + 1 < COMMIT_RETRIES:
+                await asyncio.sleep(COMMIT_BACKOFF_S * 2**attempt * random.uniform(0.5, 1.5))  # noqa: S311
+        logger.warning("Voice personal pool: a request gave up after %d contended commits", COMMIT_RETRIES)
+        raise PoolBusyError()
+
     async def _request_once(
         self, user: User, reader: CatalogReader, playcounts: dict[str, int]
     ) -> PersonalBatchCreated:
         s = self._settings
-        now = datetime.now(UTC)
+        now = _now()
         batches = await self._batches(user.id)
         used, next_at = cap_usage(batches, now, s.voice_personal_cap, s.voice_personal_window_days)
         allowance = s.voice_personal_cap if user.is_admin else s.voice_personal_cap - used
@@ -447,9 +501,12 @@ class VoicePoolService:
         per_song, budget_usd = s.voice_est_cost_per_song_usd, s.voice_monthly_budget_usd
 
         async def create(txn: Any) -> tuple[list[str], float, float, bool]:
+            last, *existing = await asyncio.gather(
+                txn.get(LAST_BATCH_COLLECTION, user.id),
+                *(txn.get(FETCH_COLLECTION, pool_id(k)) for k, _, _ in picks),
+            )
+            # Every user's request writes this one doc: read it last, so it is contended as briefly as possible.
             budget = await txn.get(BUDGET_COLLECTION, month) or {}
-            last = await txn.get(LAST_BATCH_COLLECTION, user.id)
-            existing = [await txn.get(FETCH_COLLECTION, pool_id(k)) for k, _, _ in picks]
             if last is not None and str(last.get("last_batch_id")) not in known_batches:
                 raise _StaleError
             spent = float(budget.get("est_cost_usd") or 0.0)
@@ -465,7 +522,7 @@ class VoicePoolService:
                     new += 1
                 kept.append((pick, doc))
             if not kept:
-                raise BudgetPausedError(spent)
+                raise BudgetPausedError(spent, _month_end(now))
             cost = round(new * per_song, 6)
             total = round(spent + cost, 6)
             alerted_for = _alerted_budget(budget, budget_usd)
@@ -507,7 +564,7 @@ class VoicePoolService:
             return [k for (k, _, _), _ in kept], cost, total, crossed
 
         try:
-            keys, cost, total, crossed = await self._fs.run_transaction(create)
+            keys, cost, total, crossed = await self._commit(create)
         except BudgetPausedError as e:
             logger.warning(
                 "Voice personal pool: a %d-song request refused, the $%.2f monthly budget for %s is used up "

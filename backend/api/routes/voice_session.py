@@ -166,7 +166,8 @@ async def personal_pool(user: SessionUser, service: VoicePoolServiceDep) -> Pers
 @router.post("/personal-pool", response_model=PersonalBatchCreated, status_code=status.HTTP_201_CREATED)
 async def request_personal_pool(user: SessionUser, service: VoicePoolServiceDep) -> PersonalBatchCreated:
     """Queue up to ``cap`` of your best-known songs for analysis. Refusals: 403 ``not_eligible``, 429 ``cap``
-    (with ``next_allowed_at``), 409 ``nothing_to_add`` / ``concurrent_request``, 503 ``budget_paused``."""
+    (with ``next_allowed_at``), 409 ``nothing_to_add`` / ``concurrent_request``, 503 ``budget_paused``
+    (with ``resets_at``) / ``busy``."""
     return await _call(service.request(user))
 
 
