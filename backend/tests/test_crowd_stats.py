@@ -124,8 +124,23 @@ def test_crowd_overall_at_five() -> None:
 def test_crowd_bucket_needs_five_in_bucket() -> None:
     stats = _stats(right=6, too_high=3, by_bucket={"baritone": {"right": 2, "too_high": 2}})
     fig = crowd_figure(stats, "baritone")
-    assert fig.singers == 9
+    assert fig.singers == 5  # 9, rounded down
     assert fig.bucket is None and fig.bucket_singers is None and fig.bucket_comfortable_share is None
+
+
+def test_one_singers_answer_cannot_be_worked_out() -> None:
+    """R27: five of six singers are baritones, so exact figures would give the sixth singer's answer away."""
+
+    def figure(sixth: str) -> dict:
+        votes = {"right": 4, "too_high": 1}
+        votes[sixth] = votes.get(sixth, 0) + 1
+        return crowd_figure(_stats(**votes, by_bucket={"baritone": {"right": 4, "too_high": 1}}), "baritone").model_dump()
+
+    for fig in (figure("right"), figure("too_high"), figure("too_low")):
+        assert fig["singers"] == fig["bucket_singers"] == 5  # not "there is one more singer"
+        for name, value in fig.items():
+            if name.endswith("_share") and value is not None:
+                assert value == round(value, 1), name
 
 
 def test_crowd_bucket_shown() -> None:

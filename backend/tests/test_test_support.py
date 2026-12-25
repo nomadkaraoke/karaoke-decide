@@ -721,9 +721,9 @@ def test_crowd_seed_then_route_shows_figure(client: TestClient, fs: FakeFirestor
 
     got = client.get(_crowd_url(CROWD_KEY)).json()
     assert got == {
-        "singers": 6,
-        "comfortable_share": 0.8333,
-        "too_high_share": 0.1667,
+        "singers": 5,  # 6, rounded down
+        "comfortable_share": 0.8,
+        "too_high_share": 0.2,
         "too_low_share": 0.0,
         "bucket": "baritone",
         "bucket_singers": 5,
