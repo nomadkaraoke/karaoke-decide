@@ -523,7 +523,9 @@ class RunLog:
         An episode runs from the last successful refresh until the next one. The
         first run that finds the data stale logs the ERROR and records a
         ``stale_alert`` row; later runs in the same episode log the same text at
-        WARNING. The error monitor can't be relied on for this grouping: it can
+        WARNING. Only a Cloud Run execution records the row: a run from someone's
+        terminal logs where the error monitor can't see it, so it must not use up
+        the episode's alert. The error monitor can't be relied on for this grouping: it can
         resolve a pattern after 48 quiet hours and then alerts again when the
         pattern comes back, and these jobs run days apart.
 
@@ -548,6 +550,8 @@ class RunLog:
         except Exception as e:  # noqa: BLE001 - when unsure, alert
             logger.warning(f"Could not check for an earlier stale alert: {e}")
         logger.error(message)
+        if not os.environ.get("CLOUD_RUN_JOB"):
+            return
         try:
             self.write(RunState(dump_id=dump_id), STATUS_STALE_ALERT, message)
         except Exception as e:  # noqa: BLE001 - the next run alerts again, which is the safe side

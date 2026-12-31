@@ -46,6 +46,7 @@ from datetime import UTC, datetime
 from typing import IO
 
 import httpx
+from google.api_core.exceptions import NotFound
 from google.cloud import (  # type: ignore[attr-defined]  # storage has no stubs
     bigquery,
     storage,
@@ -256,9 +257,24 @@ def check_row_counts(staging: dict[str, int | None], prod: dict[str, int | None]
     return common.check_row_counts(sql.ROW_COUNT_BOUNDS, staging, prod)
 
 
+def _row_count(bq: bigquery.Client, table_id: str) -> int | None:
+    """Rows in ``table_id``, or None if it doesn't exist. Any other BigQuery error propagates."""
+    try:
+        rows = bq.get_table(table_id).num_rows
+    except NotFound:
+        return None
+    return int(rows) if rows is not None else None
+
+
 def validate(bq: bigquery.Client, state: RunState) -> None:
-    staging = {name: common.num_rows(bq, f"{sql.S}.{name}") for name in sql.MODEL_ORDER}
-    prod = {name: common.num_rows(bq, f"{sql.P}.{name}") for name in sql.MODEL_ORDER}
+    # A ValidationError is a verdict on the export and stops it being retried, so
+    # only the data may cause one: a BigQuery error or a missing staging table
+    # (e.g. `publish --dump-id` with nothing built) is an ordinary failure.
+    staging = {name: _row_count(bq, f"{sql.S}.{name}") for name in sql.MODEL_ORDER}
+    not_built = [name for name, rows in staging.items() if rows is None]
+    if not_built:
+        raise RefreshError(f"Nothing to validate: staging tables not built: {not_built}")
+    prod = {name: _row_count(bq, f"{sql.P}.{name}") for name in sql.MODEL_ORDER}
     state.row_counts = {k: v for k, v in staging.items() if v is not None}
     for name in sql.MODEL_ORDER:
         logger.info(f"Rows {name}: staging={staging[name]} prod={prod[name]}")
@@ -320,15 +336,17 @@ def run(
     logger.info(f"ListenBrainz export {state.dump_id}")
 
     # A bad export stays bad, so it is tried once: later runs wait for the next
-    # export, and the stale alert says what the data is stuck on.
-    invalid_since = log.validation_failed_on(state.dump_id)
+    # export, and the stale alert says what the data is stuck on. An export that
+    # was published after all (e.g. --force after a fix) is not a bad export.
+    published = log.already_published(state.dump_id)
+    invalid_since = None if published else log.validation_failed_on(state.dump_id)
     log.warn_if_stale(
         "ListenBrainz",
         STALE_AFTER_DAYS,
         reason=f"newest export {state.dump_id} failed validation" if invalid_since and not dump_id else None,
     )
 
-    if do_publish and not force and log.already_published(state.dump_id):
+    if do_publish and not force and published:
         logger.info(f"Export {state.dump_id} already published; nothing to do")
         return 0
     if do_publish and not force and is_older_than_published(log, state.dump_id):

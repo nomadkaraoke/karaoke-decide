@@ -72,9 +72,11 @@ This document describes all music data available in BigQuery for use in features
      retried on every run as before.
    - Stale data (no successful refresh in over 35 days; 14 for `mb-refresh`) logs one ERROR per stale
      episode: `ListenBrainz data is stale: no successful refresh in over 35 days (last: <export>)`,
-     plus `; newest export <id> failed validation` when that is why. The run that alerts writes a
-     `stale_alert` row to the log table, and later runs log the same text at WARNING until a refresh
-     succeeds. The exact age is in an INFO line.
+     plus `; newest export <id> failed validation` when that is why. The Cloud Run execution that alerts
+     writes a `stale_alert` row to the log table, and later runs log the same text at WARNING until a
+     refresh succeeds (a run from a terminal never writes the row). The exact age is in an INFO line.
+   - Only the export's data can make it `invalid`. A BigQuery error while validating, or `publish`
+     with no staging tables, is a plain `failed`.
 
 ## Table Summary
 

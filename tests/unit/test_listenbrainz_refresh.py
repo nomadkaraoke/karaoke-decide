@@ -516,6 +516,47 @@ class TestRun:
             f"newest export {DUMP_ID} failed validation"
         ]
 
+    def test_stale_alert_does_not_blame_an_export_that_was_published_after_all(self, monkeypatch, caplog):
+        # X failed validation, then `--force` published it; no newer export for 5 weeks.
+        bq = _mock_bq(
+            published=True,
+            last_success=DUMP_ID,
+            last_success_at=datetime.now(UTC) - timedelta(days=46),
+            log_rows=[_log_row(DUMP_ID, "invalid", "Validation failed")],
+        )
+        with caplog.at_level(logging.WARNING):
+            rc, extract, _ = self._run(bq, monkeypatch)
+        assert rc == 0
+        extract.assert_not_called()
+        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+            f"ListenBrainz data is stale: no successful refresh in over 35 days (last: {DUMP_ID})"
+        ]
+
+    def test_bigquery_error_during_validation_is_not_a_verdict_on_the_export(self, monkeypatch):
+        from google.api_core.exceptions import ServiceUnavailable
+
+        bq = _mock_bq()
+        bq.get_table.side_effect = ServiceUnavailable("backend error")
+        monkeypatch.setattr(lr, "build_models", MagicMock())
+        with pytest.raises(ServiceUnavailable):
+            self._run(bq, monkeypatch)
+        assert self._statuses(bq) == ["failed"]
+        bq.get_table.side_effect = None
+        rc, extract, _ = self._run(bq, monkeypatch)  # next run retries
+        assert rc == 0
+        assert extract.call_count == 1
+        assert self._statuses(bq) == ["failed", "success"]
+
+    def test_publish_with_no_staging_tables_does_not_mark_the_export_invalid(self):
+        from google.api_core.exceptions import NotFound
+
+        bq = _mock_bq()
+        bq.get_table.side_effect = NotFound("no such table")
+        with pytest.raises(RefreshError, match="staging tables not built") as exc:
+            lr.publish_existing(bq, MagicMock(), DUMP_ID)
+        assert not isinstance(exc.value, ValidationError)
+        assert self._statuses(bq) == ["failed"]
+
     def test_stale_alert_gives_no_reason_for_a_healthy_export(self, monkeypatch, caplog):
         bq = _mock_bq(last_success="2647-20260901-000002", last_success_at=datetime.now(UTC) - timedelta(days=46))
         with caplog.at_level(logging.WARNING):
@@ -616,6 +657,10 @@ class TestRun:
 class TestStaleAlert:
     LAST = "2789-20261115-000003"
 
+    @pytest.fixture(autouse=True)
+    def _in_cloud_run(self, monkeypatch):
+        monkeypatch.setenv("CLOUD_RUN_JOB", "lb-refresh")
+
     def _warn(self, caplog, age_days, bq=None, reason=None):
         bq = bq or _mock_bq(last_success=self.LAST, last_success_at=datetime.now(UTC) - timedelta(days=age_days))
         caplog.clear()
@@ -684,6 +729,12 @@ class TestStaleAlert:
             _, records = self._warn(caplog, 45, bq=bq)
             assert len(self._errors(records)) == 1
 
-    def test_stale_alert_rows_are_not_runs(self):
-        bq = _mock_bq(log_rows=[_log_row(DUMP_ID, "stale_alert", "ListenBrainz data is stale")])
-        assert common.RunLog(bq, "p.d.log").validation_failed_on(DUMP_ID) is None
+    def test_run_outside_cloud_run_does_not_use_up_the_alert(self, caplog, monkeypatch):
+        # Its ERROR goes to a terminal, not to the error monitor.
+        monkeypatch.delenv("CLOUD_RUN_JOB")
+        bq, first = self._warn(caplog, 45)
+        assert len(self._errors(first)) == 1
+        assert bq.log_rows == []
+        monkeypatch.setenv("CLOUD_RUN_JOB", "lb-refresh")
+        _, second = self._warn(caplog, 45, bq=bq)
+        assert len(self._errors(second)) == 1
