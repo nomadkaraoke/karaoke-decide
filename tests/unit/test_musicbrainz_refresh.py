@@ -489,7 +489,7 @@ class TestRun:
         with pytest.raises(mr.RefreshError, match="Validation failed"):
             self._run(bq, monkeypatch)
         bq.copy_table.assert_not_called()
-        assert self._statuses(bq) == ["failed"]
+        assert self._statuses(bq) == ["invalid"]
 
     def test_partial_publish_is_recorded_and_staging_kept(self, monkeypatch):
         bq = _mock_bq()

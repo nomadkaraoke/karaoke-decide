@@ -65,6 +65,16 @@ This document describes all music data available in BigQuery for use in features
      (`karaoke_decide/etl/listenbrainz_refresh.py`). Same staging → validate → publish pattern as `mb-refresh`.
    - Check freshness: `SELECT * FROM karaoke_decide.lb_refresh_log ORDER BY finished_at DESC LIMIT 5`,
      or the `lb_dump` label on any `lb_*` table
+   - A bad export is tried once. If an export fails validation (or ships an empty statistics file, which
+     is caught right after extraction, before the BigQuery load), the run logs one ERROR and records
+     status `invalid`. Later runs skip that export with a WARNING and wait for the next one;
+     `run --force` retries it. Download, load and publish failures (`failed`, `partial_publish`) are
+     retried on every run as before.
+   - Stale data (no successful refresh in over 35 days; 14 for `mb-refresh`) logs one ERROR per stale
+     episode: `ListenBrainz data is stale: no successful refresh in over 35 days (last: <export>)`,
+     plus `; newest export <id> failed validation` when that is why. The run that alerts writes a
+     `stale_alert` row to the log table, and later runs log the same text at WARNING until a refresh
+     succeeds. The exact age is in an INFO line.
 
 ## Table Summary
 
@@ -89,7 +99,7 @@ Row counts as of dump `20260926-002121`; all rebuilt weekly by `mb-refresh`.
 | `mb_tracks` | new (v0.11.0) | Every track on every release (tracklists; recording → releases) |
 | `mb_release_tracks` | new (v0.14.0) | `mb_tracks` clustered by release + recording disambiguation: cheap tracklist-by-release lookups (karaoke-gen Bulk album mode) |
 | `mb_artist_credit_artists` | new (v0.11.0) | Artist credit → artist MBIDs (find releases/recordings by artist MBID) |
-| `mb_refresh_log` | — | One row per refresh run (dump, status, row counts, error) |
+| `mb_refresh_log` | — | One row per refresh run (dump, status, row counts, error). Same statuses as `lb_refresh_log` |
 | `isrc_spotify_mapping` | 17,012,103 | View: ISRC cross-reference |
 
 ### ListenBrainz Tables (Popularity)
@@ -102,7 +112,7 @@ Row counts as of export `2663-20260915-000002` (84,850 users with all-time stats
 | `lb_artist_popularity` | 3,610,639 | Listens + listeners per artist MBID, per stats range |
 | `lb_user_artist_listens` | 29,599,461 | Per-user all-time top artists (collaborative filtering input) |
 | `lb_stats_ranges` | 18 | Users + period covered per (entity, stats range) |
-| `lb_refresh_log` | — | One row per refresh run (export, status, row counts, error) |
+| `lb_refresh_log` | — | One row per refresh run (export, status, row counts, error). Status: `success`, `failed` (retried next run), `invalid` (the export failed validation; not retried), `partial_publish`. A `stale_alert` row is not a run: it marks that the stale-data alert was sent |
 
 ### Spotify Tables (Enrichment)
 

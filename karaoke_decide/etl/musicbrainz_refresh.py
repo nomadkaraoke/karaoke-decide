@@ -356,7 +356,7 @@ def validate(bq: bigquery.Client, state: RunState) -> None:
     failures = check_row_counts(staging, prod)
     failures += common.run_canaries(bq, sql.CANARY_CHECKS, MAX_BYTES_CHECK)
     if failures:
-        raise RefreshError("Validation failed, prod untouched: " + "; ".join(failures))
+        raise common.ValidationError(f"{common.VALIDATION_ERROR_PREFIX}, prod untouched: " + "; ".join(failures))
 
 
 def publish(bq: bigquery.Client, state: RunState) -> None:
