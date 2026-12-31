@@ -164,6 +164,9 @@ CREEP = "70595637-9310-45f2-a266-58f8de4874a7"
 _EXPECTED_RANGES = len(ENTITIES) * len(STATS_RANGES)
 
 # Sanity checks against staging. Each returns one BOOL ``ok`` and a ``detail``.
+# Checks that read only the staged export are a verdict on the export: if one
+# fails, the export is recorded as ``invalid`` and not retried. A check that also
+# reads other prod data must be listed in CANARIES_USING_OTHER_PROD_DATA below.
 CANARY_CHECKS: dict[str, str] = {
     "all_ranges_have_users": f"""
         SELECT COUNT(*) = {_EXPECTED_RANGES} AND MIN(users) > 0 AS ok,
@@ -221,3 +224,11 @@ CANARY_CHECKS: dict[str, str] = {
         JOIN `{S}.lb_stats_ranges` r ON r.entity = 'artists' AND r.stats_range = p.stats_range
     """,
 }
+
+# Canaries that read prod tables other than the export's own. A failure here can
+# be our data's fault (e.g. a stale mb_recordings), so on its own it is an
+# ordinary failure that the next run retries, never a verdict on the export.
+# (The models LEFT JOIN mb_*_redirects, which only merges MBIDs: a stale or empty
+# redirects table moves row counts by a fraction of a percent, so the row-count
+# bounds and the staging-only canaries stay verdicts on the export.)
+CANARIES_USING_OTHER_PROD_DATA: frozenset[str] = frozenset({"recordings_join_musicbrainz"})

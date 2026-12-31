@@ -75,8 +75,11 @@ This document describes all music data available in BigQuery for use in features
      plus `; newest export <id> failed validation` when that is why. The Cloud Run execution that alerts
      writes a `stale_alert` row to the log table, and later runs log the same text at WARNING until a
      refresh succeeds (a run from a terminal never writes the row). The exact age is in an INFO line.
-   - Only the export's data can make it `invalid`. A BigQuery error while validating, or `publish`
-     with no staging tables, is a plain `failed`.
+   - Only a verdict on the export alone makes it `invalid`: an empty statistics file, a row count
+     outside `ROW_COUNT_BOUNDS`, or a canary that reads only staging. Everything else is `failed` and
+     retried: the `recordings_join_musicbrainz` canary (it reads prod `mb_recordings`, so a stale table
+     of ours can fail it; listed in `listenbrainz_sql.CANARIES_USING_OTHER_PROD_DATA`), a BigQuery error
+     while validating, or `publish` with no staging tables. If both kinds fail in one run it is `invalid`.
 
 ## Table Summary
 

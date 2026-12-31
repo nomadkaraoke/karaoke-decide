@@ -292,7 +292,15 @@ def _is_validation_failure(row) -> bool:
     )
 
 
-def _mock_bq(num_rows=1000, published=False, canary_ok=True, last_success=None, last_success_at=None, log_rows=None):
+def _mock_bq(
+    num_rows=1000,
+    published=False,
+    canary_ok=True,
+    last_success=None,
+    last_success_at=None,
+    log_rows=None,
+    failing_canaries=(),
+):
     """BigQuery stand-in. ``bq.log_rows`` is the run log: seeded by ``log_rows``, appended to by INSERTs."""
     bq = MagicMock()
     bq.get_table.return_value = MagicMock(num_rows=num_rows, labels={})
@@ -309,7 +317,9 @@ def _mock_bq(num_rows=1000, published=False, canary_ok=True, last_success=None, 
             job.result.return_value = sorted(rows, key=lambda r: r["finished_at"])[:1]
         elif "status = 'stale_alert'" in q:
             job.result.return_value = [
-                r for r in bq.log_rows if r["status"] == "stale_alert" and r["finished_at"] > params["since"]
+                r
+                for r in bq.log_rows
+                if r["status"] == "stale_alert" and r["dump_id"] == params["d"] and r["finished_at"] > params["since"]
             ][:1]
         elif "status = 'success' AND dump_id" in q:
             job.result.return_value = [{"x": 1}] if published else []
@@ -318,7 +328,8 @@ def _mock_bq(num_rows=1000, published=False, canary_ok=True, last_success=None, 
                 [{"dump_id": last_success, "finished_at": last_success_at or datetime.now(UTC)}] if last_success else []
             )
         elif " AS ok" in q:
-            job.result.return_value = [{"ok": canary_ok, "detail": "d"}]
+            failing = any(q == sql.CANARY_CHECKS[name] for name in failing_canaries)
+            job.result.return_value = [{"ok": canary_ok and not failing, "detail": "d"}]
         else:
             job.result.return_value = []
         job.total_bytes_billed = 0
@@ -392,6 +403,47 @@ class TestRun:
         with pytest.raises(RefreshError, match="Validation failed"):
             self._run(bq, monkeypatch)
         bq.copy_table.assert_not_called()
+        assert self._statuses(bq) == ["invalid"]
+
+    # -- Which failures are a verdict on the export (invalid) and which are retried (failed) --
+
+    def test_only_one_canary_reads_prod_data_other_than_the_export(self):
+        reads_prod = {name for name, q in sql.CANARY_CHECKS.items() if f"`{sql.P}." in q}
+        assert reads_prod == sql.CANARIES_USING_OTHER_PROD_DATA == {"recordings_join_musicbrainz"}
+
+    def test_canary_on_other_prod_data_fails_the_run_but_not_the_export(self, monkeypatch):
+        # e.g. a stale mb_recordings: our fault, so the same export must be retried.
+        bq = _mock_bq(failing_canaries=["recordings_join_musicbrainz"])
+        with pytest.raises(RefreshError, match="recordings_join_musicbrainz") as exc:
+            self._run(bq, monkeypatch)
+        assert not isinstance(exc.value, ValidationError)
+        assert not str(exc.value).startswith(common.VALIDATION_ERROR_PREFIX)
+        bq.copy_table.assert_not_called()
+        assert self._statuses(bq) == ["failed"]
+        assert common.RunLog(bq, "p.d.log").validation_failed_on(DUMP_ID) is None
+        with pytest.raises(RefreshError):
+            self._run(bq, monkeypatch)  # the next run tries the same export again
+        assert self._statuses(bq) == ["failed", "failed"]
+
+    @pytest.mark.parametrize("name", sorted(set(sql.CANARY_CHECKS) - sql.CANARIES_USING_OTHER_PROD_DATA))
+    def test_canary_on_the_export_alone_marks_it_invalid(self, monkeypatch, name):
+        bq = _mock_bq(failing_canaries=[name])
+        with pytest.raises(ValidationError, match=name):
+            self._run(bq, monkeypatch)
+        assert self._statuses(bq) == ["invalid"]
+
+    def test_both_kinds_of_failure_mark_the_export_invalid(self, monkeypatch):
+        bq = _mock_bq(failing_canaries=["all_ranges_have_users", "recordings_join_musicbrainz"])
+        with pytest.raises(ValidationError, match="all_ranges_have_users.*recordings_join_musicbrainz"):
+            self._run(bq, monkeypatch)
+        assert self._statuses(bq) == ["invalid"]
+
+    def test_row_count_outside_bounds_marks_the_export_invalid(self, monkeypatch):
+        # This is what caught export 2852 (ratio 0.795 outside [0.8, 1.4]).
+        bq = _mock_bq()
+        bq.get_table.side_effect = lambda t: MagicMock(num_rows=795 if t.startswith(sql.S) else 1000, labels={})
+        with pytest.raises(ValidationError, match="ratio 0.795"):
+            self._run(bq, monkeypatch)
         assert self._statuses(bq) == ["invalid"]
 
     def test_row_count_drop_fails_validation(self, monkeypatch):
@@ -714,6 +766,22 @@ class TestStaleAlert:
         )
         _, records = self._warn(caplog, 45, bq=bq)
         assert len(self._errors(records)) == 1
+
+    def test_marker_written_for_another_episode_after_this_success_does_not_silence_it(self, caplog):
+        # A run read last success A, then B was published, then the run wrote A's marker:
+        # the row is newer than B's success but belongs to A's episode.
+        late = _log_row("2647-20260901-000002", "stale_alert", "x", datetime.now(UTC) - timedelta(days=44))
+        bq = _mock_bq(last_success=self.LAST, last_success_at=datetime.now(UTC) - timedelta(days=45), log_rows=[late])
+        _, records = self._warn(caplog, 45, bq=bq)
+        assert len(self._errors(records)) == 1
+        assert [(r["status"], r["dump_id"]) for r in bq.log_rows][-1] == ("stale_alert", self.LAST)
+
+    def test_stale_marker_query_matches_the_episode(self):
+        bq = _mock_bq(last_success=self.LAST, last_success_at=datetime.now(UTC) - timedelta(days=45))
+        common.RunLog(bq, "p.d.log").warn_if_stale("ListenBrainz", 35)
+        (call,) = [c for c in bq.query.call_args_list if "status = 'stale_alert'" in c.args[0]]
+        assert "dump_id = @d AND finished_at > @since" in call.args[0]
+        assert {p.name: p.value for p in call.kwargs["job_config"].query_parameters}["d"] == self.LAST
 
     def test_alert_repeats_if_it_could_not_be_recorded(self, caplog):
         bq = _mock_bq(last_success=self.LAST, last_success_at=datetime.now(UTC) - timedelta(days=45))

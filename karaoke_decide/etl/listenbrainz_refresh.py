@@ -46,7 +46,6 @@ from datetime import UTC, datetime
 from typing import IO
 
 import httpx
-from google.api_core.exceptions import NotFound
 from google.cloud import (  # type: ignore[attr-defined]  # storage has no stubs
     bigquery,
     storage,
@@ -257,32 +256,39 @@ def check_row_counts(staging: dict[str, int | None], prod: dict[str, int | None]
     return common.check_row_counts(sql.ROW_COUNT_BOUNDS, staging, prod)
 
 
-def _row_count(bq: bigquery.Client, table_id: str) -> int | None:
-    """Rows in ``table_id``, or None if it doesn't exist. Any other BigQuery error propagates."""
-    try:
-        rows = bq.get_table(table_id).num_rows
-    except NotFound:
-        return None
-    return int(rows) if rows is not None else None
-
-
 def validate(bq: bigquery.Client, state: RunState) -> None:
-    # A ValidationError is a verdict on the export and stops it being retried, so
-    # only the data may cause one: a BigQuery error or a missing staging table
-    # (e.g. `publish --dump-id` with nothing built) is an ordinary failure.
-    staging = {name: _row_count(bq, f"{sql.S}.{name}") for name in sql.MODEL_ORDER}
+    """Check staging before publishing. Raises, with prod untouched, on any failure.
+
+    ValidationError (status ``invalid``, export not retried) is a verdict on the
+    export alone: its row counts against the bounds, and the canaries that read
+    only staging. Everything else is a plain RefreshError or the BigQuery error
+    itself (status ``failed``, retried next run): a canary that reads other prod
+    data (sql.CANARIES_USING_OTHER_PROD_DATA), a BigQuery error, or a missing
+    staging table (e.g. `publish --dump-id` with nothing built). If both kinds
+    fail in one run, the export is invalid.
+    """
+    staging = {name: common.row_count(bq, f"{sql.S}.{name}") for name in sql.MODEL_ORDER}
     not_built = [name for name, rows in staging.items() if rows is None]
     if not_built:
         raise RefreshError(f"Nothing to validate: staging tables not built: {not_built}")
-    prod = {name: _row_count(bq, f"{sql.P}.{name}") for name in sql.MODEL_ORDER}
+    prod = {name: common.row_count(bq, f"{sql.P}.{name}") for name in sql.MODEL_ORDER}
     state.row_counts = {k: v for k, v in staging.items() if v is not None}
     for name in sql.MODEL_ORDER:
         logger.info(f"Rows {name}: staging={staging[name]} prod={prod[name]}")
 
+    ours = sql.CANARIES_USING_OTHER_PROD_DATA
+    export_checks = {name: query for name, query in sql.CANARY_CHECKS.items() if name not in ours}
+    other_checks = {name: query for name, query in sql.CANARY_CHECKS.items() if name in ours}
     failures = check_row_counts(staging, prod)
-    failures += common.run_canaries(bq, sql.CANARY_CHECKS, MAX_BYTES_CHECK)
+    failures += common.run_canaries(bq, export_checks, MAX_BYTES_CHECK)
+    retryable = common.run_canaries(bq, other_checks, MAX_BYTES_CHECK)
     if failures:
-        raise ValidationError(f"{common.VALIDATION_ERROR_PREFIX}, prod untouched: " + "; ".join(failures))
+        raise ValidationError(f"{common.VALIDATION_ERROR_PREFIX}, prod untouched: " + "; ".join(failures + retryable))
+    if retryable:
+        # Must not start with VALIDATION_ERROR_PREFIX: this is not a verdict on the export.
+        raise RefreshError(
+            "Check against other prod data failed, prod untouched (will retry next run): " + "; ".join(retryable)
+        )
 
 
 def publish(bq: bigquery.Client, state: RunState) -> None:

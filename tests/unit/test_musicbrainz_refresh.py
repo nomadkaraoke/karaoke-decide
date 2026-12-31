@@ -491,6 +491,17 @@ class TestRun:
         bq.copy_table.assert_not_called()
         assert self._statuses(bq) == ["invalid"]
 
+    def test_metadata_error_during_validation_is_failed_not_invalid(self, monkeypatch):
+        from google.api_core.exceptions import ServiceUnavailable
+
+        bq = _mock_bq()
+        bq.get_table.side_effect = ServiceUnavailable("backend error")
+        monkeypatch.setattr(mr, "build_models", MagicMock())
+        with pytest.raises(ServiceUnavailable):
+            self._run(bq, monkeypatch)
+        bq.copy_table.assert_not_called()
+        assert self._statuses(bq) == ["failed"]
+
     def test_partial_publish_is_recorded_and_staging_kept(self, monkeypatch):
         bq = _mock_bq()
         calls = {"n": 0}

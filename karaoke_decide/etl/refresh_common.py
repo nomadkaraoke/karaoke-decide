@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 from typing import IO, Any
 
 import httpx
+from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 
 from karaoke_decide.core.cloud_logging import CloudLoggingFormatter
@@ -70,6 +71,9 @@ class PartialPublishError(RefreshError):
 
 class ValidationError(RefreshError):
     """The dump's own data failed validation; prod tables were not modified.
+
+    Raise it only for a verdict on the dump alone. A check that can fail because
+    of our own data or an outage raises a plain RefreshError.
 
     Unlike a download or BigQuery error, running the same dump again gives the
     same verdict, so the run log records it as ``invalid`` and jobs can wait
@@ -347,6 +351,19 @@ def num_rows(bq: bigquery.Client, table_id: str) -> int | None:
     return int(rows) if rows is not None else None
 
 
+def row_count(bq: bigquery.Client, table_id: str) -> int | None:
+    """Rows in ``table_id``, or None if it doesn't exist. Any other BigQuery error propagates.
+
+    For validation: there a None reads as "table missing", which must not be
+    confused with a metadata request that failed.
+    """
+    try:
+        rows = bq.get_table(table_id).num_rows
+    except NotFound:
+        return None
+    return int(rows) if rows is not None else None
+
+
 def check_row_counts(
     bounds_by_table: dict[str, tuple[float, float] | None],
     staging: dict[str, int | None],
@@ -507,11 +524,18 @@ class RunLog:
         )
         return rows[0]["finished_at"] if rows else None
 
-    def _stale_alerted_since(self, since: datetime) -> bool:
-        cfg = bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter("since", "TIMESTAMP", since)])
+    def _stale_alerted(self, dump_id: str, since: datetime) -> bool:
+        """True if this episode (last success = ``dump_id``, finished ``since``) already alerted."""
+        cfg = bigquery.QueryJobConfig(
+            query_parameters=[
+                bigquery.ScalarQueryParameter("d", "STRING", dump_id),
+                bigquery.ScalarQueryParameter("since", "TIMESTAMP", since),
+            ]
+        )
         rows = list(
             self.bq.query(
-                f"SELECT 1 FROM `{self.table}` WHERE status = '{STATUS_STALE_ALERT}' AND finished_at > @since LIMIT 1",
+                f"SELECT 1 FROM `{self.table}` WHERE status = '{STATUS_STALE_ALERT}' AND dump_id = @d "
+                "AND finished_at > @since LIMIT 1",
                 job_config=cfg,
             ).result()
         )
@@ -522,7 +546,7 @@ class RunLog:
 
         An episode runs from the last successful refresh until the next one. The
         first run that finds the data stale logs the ERROR and records a
-        ``stale_alert`` row; later runs in the same episode log the same text at
+        ``stale_alert`` row under the last successful dump's id; later runs in the same episode log the same text at
         WARNING. Only a Cloud Run execution records the row: a run from someone's
         terminal logs where the error monitor can't see it, so it must not use up
         the episode's alert. The error monitor can't be relied on for this grouping: it can
@@ -544,7 +568,7 @@ class RunLog:
             message += f"; {reason}"
         logger.info(f"{what} last successful refresh {dump_id} finished {finished_at:%Y-%m-%d}, {age_days} days ago")
         try:
-            if self._stale_alerted_since(finished_at):
+            if self._stale_alerted(dump_id, finished_at):
                 logger.warning(f"{message} [already alerted]")
                 return
         except Exception as e:  # noqa: BLE001 - when unsure, alert
