@@ -347,8 +347,10 @@ def check_row_counts(staging: dict[str, int | None], prod: dict[str, int | None]
 
 
 def validate(bq: bigquery.Client, state: RunState) -> None:
-    staging = {name: common.num_rows(bq, f"{sql.S}.{name}") for name in sql.MODEL_ORDER}
-    prod = {name: common.num_rows(bq, f"{sql.P}.{name}") for name in sql.MODEL_ORDER}
+    # row_count, not num_rows: a failed metadata request must fail the run as
+    # itself, not read as "staging table empty or missing" (a validation failure).
+    staging = {name: common.row_count(bq, f"{sql.S}.{name}") for name in sql.MODEL_ORDER}
+    prod = {name: common.row_count(bq, f"{sql.P}.{name}") for name in sql.MODEL_ORDER}
     state.row_counts = {k: v for k, v in staging.items() if v is not None}
     for name in sql.MODEL_ORDER:
         logger.info(f"Rows {name}: staging={staging[name]} prod={prod[name]}")
@@ -356,7 +358,7 @@ def validate(bq: bigquery.Client, state: RunState) -> None:
     failures = check_row_counts(staging, prod)
     failures += common.run_canaries(bq, sql.CANARY_CHECKS, MAX_BYTES_CHECK)
     if failures:
-        raise RefreshError("Validation failed, prod untouched: " + "; ".join(failures))
+        raise common.ValidationError(f"{common.VALIDATION_ERROR_PREFIX}, prod untouched: " + "; ".join(failures))
 
 
 def publish(bq: bigquery.Client, state: RunState) -> None:

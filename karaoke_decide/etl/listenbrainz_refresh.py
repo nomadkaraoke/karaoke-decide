@@ -4,13 +4,16 @@ Runs as the ``lb-refresh`` Cloud Run Job (Cloud Scheduler, twice a week; a
 new full export appears on the 1st and 15th). Steps:
 
 1. CHECK     Find the newest full export whose statistics dump + .sha256 are
-             both uploaded; exit if that dump is already published.
+             both uploaded; exit if that dump is already published, or if it
+             already failed validation (a bad export stays bad: we wait for the
+             next one, ``--force`` retries it).
 2. EXTRACT   Download the ~22 GB ``.tar.zst`` once into GCS (resumable, SHA256-verified,
              reused by reruns; refresh_common.cache_archive), then stream it back,
              decompress with zstd and copy only the ``artists_*`` and
              ``recordings_*`` JSONL members to
              ``gs://nomadkaraoke-musicbrainz-data/staging/listenbrainz/<dump_id>/``.
-             Nothing is written to local disk.
+             Nothing is written to local disk. An empty statistics file fails
+             validation here, before the long BigQuery load.
 3. LOAD      BigQuery JSON load jobs (free) into
              ``listenbrainz_staging.raw_<entity>_<range>`` (nested, minimal schema).
 4. BUILD     SQL models (listenbrainz_sql.MODELS) -> ``listenbrainz_staging.<table>``.
@@ -36,7 +39,6 @@ from __future__ import annotations
 import argparse
 import logging
 import re
-import shutil
 import sys
 import traceback
 from dataclasses import dataclass
@@ -51,7 +53,7 @@ from google.cloud import (  # type: ignore[attr-defined]  # storage has no stubs
 
 from karaoke_decide.etl import listenbrainz_sql as sql
 from karaoke_decide.etl import refresh_common as common
-from karaoke_decide.etl.refresh_common import CHUNK, GIB, RefreshError, RunState
+from karaoke_decide.etl.refresh_common import CHUNK, GIB, RefreshError, RunState, ValidationError
 
 logger = logging.getLogger("lb_refresh")
 
@@ -170,11 +172,17 @@ def extract_dump_to_gcs(
     decompress_cmd: list[str] | None = None,
 ) -> None:
     bucket = gcs.bucket(GCS_BUCKET)
+    empty: list[str] = []
 
     def upload(table: str, fileobj: IO[bytes]) -> None:
         blob = bucket.blob(gcs_blob_name(state.dump_id, table))
+        has_rows = False
         with blob.open("wb", chunk_size=64 * 1024 * 1024, content_type="application/x-ndjson") as out:
-            shutil.copyfileobj(fileobj, out, CHUNK)
+            while chunk := fileobj.read(CHUNK):
+                has_rows = has_rows or bool(chunk.strip())
+                out.write(chunk)
+        if not has_rows:
+            empty.append(table)
 
     blob = common.cache_archive(http, bucket, dump.url, archive_blob_name(dump), dump.sha256)
     logger.info(f"Extracting gs://{GCS_BUCKET}/{archive_blob_name(dump)}")
@@ -188,6 +196,13 @@ def extract_dump_to_gcs(
         meta_files=META_FILES,
     )
     state.schema_sequence = meta.get("SCHEMA_SEQUENCE")
+    if empty:
+        # Every range is required (the all_ranges_have_users canary), so this export
+        # can't pass. Say so now instead of after loading ~85 GiB into BigQuery.
+        raise ValidationError(
+            f"{common.VALIDATION_ERROR_PREFIX}, prod untouched: "
+            f"export {state.dump_id} has empty statistics files: {sorted(empty)}"
+        )
     logger.info(f"Extracted {len(sql.RAW_FILES)} statistics files (meta={meta})")
 
 
@@ -242,16 +257,38 @@ def check_row_counts(staging: dict[str, int | None], prod: dict[str, int | None]
 
 
 def validate(bq: bigquery.Client, state: RunState) -> None:
-    staging = {name: common.num_rows(bq, f"{sql.S}.{name}") for name in sql.MODEL_ORDER}
-    prod = {name: common.num_rows(bq, f"{sql.P}.{name}") for name in sql.MODEL_ORDER}
+    """Check staging before publishing. Raises, with prod untouched, on any failure.
+
+    ValidationError (status ``invalid``, export not retried) is a verdict on the
+    export alone: its row counts against the bounds, and the canaries that read
+    only staging. Everything else is a plain RefreshError or the BigQuery error
+    itself (status ``failed``, retried next run): a canary that reads other prod
+    data (sql.CANARIES_USING_OTHER_PROD_DATA), a BigQuery error, or a missing
+    staging table (e.g. `publish --dump-id` with nothing built). If both kinds
+    fail in one run, the export is invalid.
+    """
+    staging = {name: common.row_count(bq, f"{sql.S}.{name}") for name in sql.MODEL_ORDER}
+    not_built = [name for name, rows in staging.items() if rows is None]
+    if not_built:
+        raise RefreshError(f"Nothing to validate: staging tables not built: {not_built}")
+    prod = {name: common.row_count(bq, f"{sql.P}.{name}") for name in sql.MODEL_ORDER}
     state.row_counts = {k: v for k, v in staging.items() if v is not None}
     for name in sql.MODEL_ORDER:
         logger.info(f"Rows {name}: staging={staging[name]} prod={prod[name]}")
 
+    ours = sql.CANARIES_USING_OTHER_PROD_DATA
+    export_checks = {name: query for name, query in sql.CANARY_CHECKS.items() if name not in ours}
+    other_checks = {name: query for name, query in sql.CANARY_CHECKS.items() if name in ours}
     failures = check_row_counts(staging, prod)
-    failures += common.run_canaries(bq, sql.CANARY_CHECKS, MAX_BYTES_CHECK)
+    failures += common.run_canaries(bq, export_checks, MAX_BYTES_CHECK)
+    retryable = common.run_canaries(bq, other_checks, MAX_BYTES_CHECK)
     if failures:
-        raise RefreshError("Validation failed, prod untouched: " + "; ".join(failures))
+        raise ValidationError(f"{common.VALIDATION_ERROR_PREFIX}, prod untouched: " + "; ".join(failures + retryable))
+    if retryable:
+        # Must not start with VALIDATION_ERROR_PREFIX: this is not a verdict on the export.
+        raise RefreshError(
+            "Check against other prod data failed, prod untouched (will retry next run): " + "; ".join(retryable)
+        )
 
 
 def publish(bq: bigquery.Client, state: RunState) -> None:
@@ -290,24 +327,44 @@ def run(
 ) -> int:
     log = _log(bq)
     log.ensure()
-    log.warn_if_stale("ListenBrainz", STALE_AFTER_DAYS)
     dump: StatsDump | None = None
     if skip_extract or reuse_gcs:
         if not dump_id:
             raise RefreshError("--skip-extract / --reuse-gcs need --dump-id")
         state = RunState(dump_id=dump_id)
     else:
-        dump = resolve_dump(http, dump_id)
+        try:
+            dump = resolve_dump(http, dump_id)
+        except Exception:
+            log.warn_if_stale("ListenBrainz", STALE_AFTER_DAYS)
+            raise
         state = RunState(dump_id=dump.dump_id)
     logger.info(f"ListenBrainz export {state.dump_id}")
 
-    if do_publish and not force and log.already_published(state.dump_id):
+    # A bad export stays bad, so it is tried once: later runs wait for the next
+    # export, and the stale alert says what the data is stuck on. An export that
+    # was published after all (e.g. --force after a fix) is not a bad export.
+    published = log.already_published(state.dump_id)
+    invalid_since = None if published else log.validation_failed_on(state.dump_id)
+    log.warn_if_stale(
+        "ListenBrainz",
+        STALE_AFTER_DAYS,
+        reason=f"newest export {state.dump_id} failed validation" if invalid_since and not dump_id else None,
+    )
+
+    if do_publish and not force and published:
         logger.info(f"Export {state.dump_id} already published; nothing to do")
         return 0
     if do_publish and not force and is_older_than_published(log, state.dump_id):
         # e.g. the newest export vanished from the mirror and we fell back to an
         # older one: never replace fresher prod data with staler stats.
         logger.warning(f"Export {state.dump_id} is older than the last published export; skipping (use --force)")
+        return 0
+    if do_publish and not force and invalid_since is not None:
+        logger.warning(
+            f"Export {state.dump_id} failed validation on {invalid_since:%Y-%m-%d}, "
+            "waiting for a newer export; use --force to retry"
+        )
         return 0
 
     try:
@@ -358,7 +415,9 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p_run = sub.add_parser("run", help="Full refresh")
     p_run.add_argument("--dump-id", help="Export to load, e.g. 2663-20260915-000002 (default: newest complete)")
-    p_run.add_argument("--force", action="store_true", help="Reload even if this export was already published")
+    p_run.add_argument(
+        "--force", action="store_true", help="Reload even if this export was already published or failed validation"
+    )
     p_run.add_argument("--no-publish", action="store_true", help="Build + validate staging only")
     p_run.add_argument("--skip-extract", action="store_true", help="Reuse raw tables already loaded in staging")
     p_run.add_argument(
